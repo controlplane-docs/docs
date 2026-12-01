@@ -22,9 +22,9 @@ Nextcloud Server is licensed AGPL-3.0 and this is the free community edition. Ab
 | Workload | `RELEASE_NAME-nextcloud` | Web UI, WebDAV and sync clients on port 80 (standard, 1-10 replicas) | — |
 | Workload | `RELEASE_NAME-nextcloud-cron` | Background jobs every 5 minutes (standard, 1 replica) | — |
 | Volume set | `RELEASE_NAME-nextcloud-data` | Shared volume with `config/`, `custom_apps/` and, with local storage, all files | — |
-| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL (stateful, 1 replica) | `postgres.enabled: true` (default) |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 18 (stateful, 1 replica) | `postgres.enabled: true` (default) |
 | Volume set | `RELEASE_NAME-pg-vs` | Persistent data for the single-instance PostgreSQL | `postgres.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha` | PostgreSQL cluster managed by Patroni (stateful, 3 replicas) | `postgresHA.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-ha` | PostgreSQL cluster managed by Patroni (stateful, 3 replicas; PostgreSQL 18 for a new cluster) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint Nextcloud connects through | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-etcd` | Consensus store for Patroni (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-redis` | Password-protected Redis for file locks, cache and sessions (stateful, 1 replica) | `redis.enabled: true` (default) |
@@ -101,7 +101,7 @@ Install from the marketplace registry, naming your three secrets and the one loc
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nextcloud \
-  --version 1.0.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set location=LOCATION_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
@@ -221,7 +221,7 @@ internalAccess:
 # set postgresHA.enabled: true (and postgres.enabled: false) for near-zero-downtime upgrades and failover
 postgres:
   enabled: true
-  image: postgres:18
+  image: postgres:18                # Nextcloud 34 suggests PostgreSQL 14-18; 19 runs but its admin overview warns (Upgrading from 1.x)
   config:
     # REQUIRED — MUST EXIST BEFORE INSTALL, or the deployment WEDGES silently. A `dictionary` with the
     # keys username, password, database (see README Prerequisites).
@@ -236,7 +236,7 @@ postgres:
 
   backup:                          # pass-through to the postgres template's backup feature
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0   # tag must match the postgres major
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0   # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
     schedule: "0 2 * * *"          # daily at 02:00 UTC
     resources:
       cpu: 100m
@@ -263,6 +263,7 @@ postgres:
 
 ```yaml
 # 3 Patroni replicas, 3 etcd and an HAProxy leader endpoint; enable exactly one of postgres / postgresHA.
+# New clusters run PostgreSQL 18; a cluster created by a 1.x release stays on 17 (Upgrading from 1.x).
 postgresHA:
   enabled: false
   config:
@@ -284,7 +285,7 @@ postgresHA:
       cpu: 100m
       memory: 512Mi                # wal-g backups need at least 512Mi
     logical:
-      image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0
+      image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0   # backs up PostgreSQL 17 and 18 clusters
       schedule: "0 2 * * *"        # daily at 02:00 UTC
     walg:
       intervalSeconds: 21600       # every 6 hours
@@ -427,6 +428,79 @@ Three things make up an instance, and they are backed up separately:
 
 A database backup alone does not restore Nextcloud; it needs the saved `config.php` too.
 
+### Upgrading from 1.x
+
+**Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with; new HA releases start on PostgreSQL 18. Moving an existing cluster to 18 is a copy into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. The second release is a new Nextcloud release installed as in step 1 of **Moving to PostgreSQL 19** below, but with `postgresHA.enabled: true` and `postgres.enabled: false`; its database workloads are `RELEASE_NAME-postgres-ha` and `RELEASE_NAME-postgres-ha-proxy`, so those commands apply as written. Its `pg_dumpall` takes the place of step 3 there; steps 2, 4 and 5 (maintenance mode, the volume copy, the restart) still apply.
+
+**Single-instance database (`postgres.enabled: true`, the default):** stays on PostgreSQL 18, the 1.x default, so a plain upgrade needs no action. A data directory only opens with its own PostgreSQL major, and a guard checks that before the server starts: with a `postgres.image` of another major the server is not started, nothing on the volume changes, `RELEASE_NAME-postgres` stays not ready, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run. The Console upgrade wizard keeps the installed image (**Advanced → Database server → Postgres image**) and warns before a change to another major.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+#### Moving to PostgreSQL 19 (optional)
+
+Nextcloud 34 suggests PostgreSQL 14 to 18. PostgreSQL 19 runs, and Nextcloud's admin overview then lists a database-version warning that 19 is outside that range.
+
+The move is side by side. Nextcloud keeps state in two places: the database, and the volume's `config/` (`config.php` with the `instanceid`, `passwordsalt` and `secret` that app passwords and stored credentials depend on), `custom_apps/` and `data/`. Both move together. Nextcloud gets a new endpoint and answers 503 (maintenance mode) during the copy.
+
+1. Install this version as a NEW release in the same GVC with `postgres.image: postgres:19`, the same `location`, the same secrets (`admin.secretName`, `postgres.config.credentialsSecretName`, the Redis password) and a `volumeset.capacity` that holds the old volume. With `storage.type: s3`, install the new release with `storage.type: local` for now: its own first install writes objects named by file ID, and a fresh database's file IDs would overwrite your files in the bucket. Wait until `NEW_RELEASE-nextcloud` is ready (do not sign in), then stop its cron worker:
+
+   ```bash
+   cpln workload stop NEW_RELEASE-nextcloud-cron --gvc GVC_NAME
+   ```
+
+2. Put the old release in maintenance mode, so nothing changes from here on (its cron worker skips its runs too):
+
+   ```bash
+   cpln workload exec OLD_RELEASE-nextcloud --gvc GVC_NAME --container nextcloud -- \
+     setpriv --reuid=33 --regid=33 --init-groups php /var/www/html/occ maintenance:mode --on
+   ```
+
+3. Replace the new release's database with the old one, from inside the new database container. The PostgreSQL 19 `pg_dump` reads the old server, and `--clean --if-exists` first drops what the new Nextcloud created:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+   ```
+
+4. Copy the old volume over the new one through your machine (with `storage.type: local` this is every file, so allow the disk space and time). The new release's own `data/` and `custom_apps/` are removed first; its `config/` is overwritten:
+
+   The files travel in 8 MB pieces, each checked against its checksum, because `cpln workload exec` can cut off long output without reporting an error. The old container needs free space in `/tmp` for one compressed copy of the files.
+
+   ```bash
+   OLD=OLD_RELEASE-nextcloud NEW=NEW_RELEASE-nextcloud GVC=GVC_NAME C=nextcloud
+   cpln workload exec $NEW --gvc $GVC --container $C -- rm -rf /srv/nextcloud/data /srv/nextcloud/custom_apps
+   # pack the files in the old container, split them, and list each piece's checksum
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c \
+     'cd /srv/nextcloud && tar czf /tmp/copy.tgz config custom_apps data && cd /tmp && split -b 8m copy.tgz copypart. && rm copy.tgz && md5sum copypart.*; sleep 3' > copyparts.md5
+   # fetch each piece until its checksum matches (the trailing sleep lets all output arrive)
+   mkdir -p ./copyparts
+   while read -r sum name; do
+     until [ -f "./copyparts/$name" ] && [ "$(openssl md5 < "./copyparts/$name" | awk '{print $NF}')" = "$sum" ]; do
+       cpln workload exec $OLD --gvc $GVC --container $C -- sh -c "base64 /tmp/$name; sleep 5" </dev/null | base64 -d > "./copyparts/$name"
+     done
+   done < copyparts.md5
+   # upload the pieces, then unpack them only if every piece arrived intact
+   for f in ./copyparts/copypart.* ./copyparts.md5; do cpln cp "$f" "$NEW:/tmp/$(basename "$f")" --gvc $GVC --container $C; done
+   cpln workload exec $NEW --gvc $GVC --container $C -- sh -c \
+     'cd /tmp && md5sum -c copyparts.md5 && cat copypart.* | tar xzf - -C /srv/nextcloud && chown -R www-data:www-data /srv/nextcloud && rm -f /tmp/copypart.* /tmp/copyparts.md5; sleep 3'
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c 'rm -f /tmp/copypart.* /tmp/copyparts.md5'
+   ```
+
+   If `md5sum -c` reports a piece as `FAILED`, nothing was unpacked: delete that piece from `./copyparts`, then run the fetch loop and the last three commands again.
+
+5. Take the new release out of maintenance mode (the copied `config.php` carries the old release's flag) and restart it on the copied state:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-nextcloud --gvc GVC_NAME --container nextcloud -- \
+     setpriv --reuid=33 --regid=33 --init-groups php /var/www/html/occ maintenance:mode --off
+   ```
+
+   With `storage.type: local`, run `cpln workload force-redeployment NEW_RELEASE-nextcloud --gvc GVC_NAME`. With `storage.type: s3`, run `cpln helm upgrade NEW_RELEASE oci://ghcr.io/controlplane-com/templates/nextcloud --version 2.0.0 --gvc GVC_NAME -f my-values.yaml` with the old release's `storage` values: the copied `config/` names your bucket, so the boot check accepts it. Then start the cron worker: `cpln workload start NEW_RELEASE-nextcloud-cron --gvc GVC_NAME`.
+
+6. Sign in with your existing account (browser sessions start over), check your files and shares, point your sync clients at the new address (or move your custom domain and `nextcloud.publicUrl`), then uninstall the old release. Your S3 bucket is not part of either release and is kept.
+
 ### Scaling and Availability
 
 Set `nextcloud.replicas` to 2 or more (up to 10) for more capacity and rolling restarts without downtime; this requires `redis.enabled: true`. Set `postgresHA.enabled: true` (and `postgres.enabled: false`) for a database that survives restarts and failover. Both together give near-zero-downtime restarts. Only one replica installs or upgrades Nextcloud at a time, and Nextcloud version upgrades always take it offline for a few minutes.
@@ -468,6 +542,7 @@ cpln workload force-redeployment RELEASE_NAME-nextcloud-cron --gvc GVC_NAME
 
 ## Important Notes
 
+- **The single-instance database stays on PostgreSQL 18** (Nextcloud 34 suggests 14 to 18), so a 1.x release upgrades with no action. Keep `postgres.image` at the installed major: another major refuses to start (data untouched). Moving to PostgreSQL 19 is optional, a dump and restore into a new release plus a copy of the volume, after which the admin overview warns about the database version. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Copy `config/config.php` somewhere safe after the first install.** It holds the instance `secret`, `passwordsalt` and `instanceid`, which are on the volume only: a database backup cannot fully restore Nextcloud without them. It also holds the Redis password (and S3 keys, if set), so store it as a secret: `cpln workload exec RELEASE_NAME-nextcloud --gvc GVC_NAME --container nextcloud -- cat /srv/nextcloud/config/config.php > config.php`. The database password is never written to it.
 - **The volume is not snapshotted and is deleted on uninstall,** with every file when `storage.type` is `local`. Use `storage.type: s3` for files that must outlive the release.
 - **`storage.type` and `storage.s3.bucket` are fixed at install.** Nextcloud cannot move files between them.

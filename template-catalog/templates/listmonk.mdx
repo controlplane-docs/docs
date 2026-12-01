@@ -22,11 +22,11 @@ This template does not create a GVC. You must deploy it into an existing GVC.
 | Workload | `RELEASE_NAME-listmonk` | Listmonk server — admin UI, public pages, HTTP API on port `9000` (stateful, 1 replica) | — |
 | Volume set | `RELEASE_NAME-listmonk-uploads` | Media uploaded through the admin UI, mounted at `/listmonk/uploads` (`ext4`, 10 GiB by default) | — |
 | Identity & Policy | `RELEASE_NAME-listmonk-identity`, `RELEASE_NAME-listmonk-policy` | Grants the listmonk workload `reveal` on exactly two secrets: your admin secret and the database credentials secret | — |
-| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 18 (stateful, 1 replica, port `5432`) | default — `postgres.enabled: true` |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 19 (stateful, 1 replica, port `5432`) | default — `postgres.enabled: true` |
 | Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL data (`ext4`, 10 GiB by default) | `postgres.enabled: true` |
 | Identity & Policy | `RELEASE_NAME-pg-identity`, `RELEASE_NAME-pg-policy` | Grants the database workload `reveal` on the database credentials secret | `postgres.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-backup` | Scheduled `pg_dump` to object storage (cron) | `postgres.backup.enabled: true` |
-| Workloads | `RELEASE_NAME-postgres-ha`, `RELEASE_NAME-etcd`, `RELEASE_NAME-postgres-ha-proxy` | Patroni PostgreSQL (3 replicas), etcd (3 replicas), and the HAProxy leader endpoint listmonk connects through | `postgresHA.enabled: true` |
+| Workloads | `RELEASE_NAME-postgres-ha`, `RELEASE_NAME-etcd`, `RELEASE_NAME-postgres-ha-proxy` | Patroni PostgreSQL (3 replicas; PostgreSQL 18 for a new cluster), etcd (3 replicas), and the HAProxy leader endpoint listmonk connects through | `postgresHA.enabled: true` |
 | Volume sets | `RELEASE_NAME-postgres-ha-vs`, `RELEASE_NAME-etcd-vs` | PostgreSQL and etcd data, one volume per replica | `postgresHA.enabled: true` |
 | Identities & Policies | `RELEASE_NAME-postgres-ha-identity`, `RELEASE_NAME-postgres-ha-policy`, `RELEASE_NAME-etcd-identity`, `RELEASE_NAME-etcd-policy` | Secret access for the HA store | `postgresHA.enabled: true` |
 | Secrets | `RELEASE_NAME-patroni-startup`, `RELEASE_NAME-postgres-proxy-startup`, `RELEASE_NAME-etcd-startup`, `RELEASE_NAME-wal-g-backup-script` | Startup scripts for the HA store | `postgresHA.enabled: true` |
@@ -95,7 +95,7 @@ Install into an existing GVC, naming the admin and database credentials secrets 
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk \
-  --version 1.6.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
@@ -140,6 +140,9 @@ resources: # single Go binary — light footprint
 # Persistent media uploads (filesystem media store), mounted at /listmonk/uploads
 volumeset:
   capacity: 10 # initial capacity in GiB (minimum is 10)
+  snapshots:
+    schedule: "0 3 * * *" # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d # how long each snapshot is kept
 
 timezone: Etc/UTC # container TZ — governs campaign scheduling times
 ```
@@ -190,7 +193,7 @@ The default backing store. Exactly one of `postgres` or `postgresHA` must be ena
 ```yaml
 postgres:
   enabled: true
-  image: postgres:18 # listmonk requires Postgres 12+
+  image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (Upgrading from 1.x)
   config:
     # REQUIRED PREREQUISITE SECRET (single-instance mode) — CREATE IT BEFORE YOU
     # INSTALL. If it does not exist the deployment WEDGES silently and looks like
@@ -210,7 +213,7 @@ postgres:
   # postgres template's native backup. See README "Storage setup".
   backup:
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0 # 18.1.0 = PG18, 17.1.0 = PG17
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
     schedule: "0 2 * * *" # daily at 2am UTC
     resources:
       cpu: 100m
@@ -247,7 +250,7 @@ postgres:
 
 postgresHA:
   enabled: true # set postgresHA.enabled: true for near-zero-downtime upgrades and failover
-  image: controlplanecorporation/patroni-postgres:0.8 # pgvector 0.8.7 (CVE-2026-103484); 0.1-0.7 are refused
+  image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters (bundles 14-18); tags 0.1-0.7 are refused (CVE-2026-103484)
   config:
     # REQUIRED PREREQUISITE SECRET (HA mode) — the same kind of `dictionary`
     # secret as postgres.config.credentialsSecretName above (keys: username,
@@ -263,9 +266,9 @@ postgresHA:
     mode: logical # logical or wal-g
     resources:
       cpu: 100m
-      memory: 128Mi
+      memory: 512Mi # 128Mi OOM-kills wal-g mid-backup
     logical:
-      image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0
+      image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0 # backs up PostgreSQL 17 and 18 clusters
       schedule: "0 2 * * *" # daily at 2am UTC
     walg:
       intervalSeconds: 21600 # every 6 hours
@@ -289,6 +292,8 @@ postgresHA:
       credentialsSecretName: my-listmonk-minio-credentials
       prefix: listmonk/backups
 ```
+
+A new HA cluster runs PostgreSQL 18; a cluster created by a 1.x release stays on PostgreSQL 17 (see [Upgrading from 1.x](#upgrading-from-1-x)).
 
 The HA store's own tuning (Patroni resources, etcd compaction, PgBouncer) is documented on the [PostgreSQL Highly Available](/template-catalog/templates/postgres-highly-available) page.
 
@@ -350,15 +355,30 @@ Database backups are off by default. When enabled, a scheduled backup job runs i
         If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your AWS account. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an IAM policy granting the required S3 actions on the bucket, and set `backup.aws.policyName` to its name:
+        Create an IAM policy granting the required S3 actions on the bucket, and set `backup.aws.policyName` to its name. The backup identity carries only this policy, so it needs every action listed:
 
         ```json
         {
           "Version": "2012-10-17",
-          "Statement": [
-            { "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::my-backup-bucket" },
-            { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::my-backup-bucket/*" }
-          ]
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": [
+              "s3:ListBucket",
+              "s3:GetBucketLocation",
+              "s3:GetObject",
+              "s3:GetObjectVersion",
+              "s3:PutObject",
+              "s3:DeleteObject",
+              "s3:DeleteObjectVersion",
+              "s3:AbortMultipartUpload",
+              "s3:ListBucketMultipartUploads",
+              "s3:ListMultipartUploadParts"
+            ],
+            "Resource": [
+              "arn:aws:s3:::my-backup-bucket",
+              "arn:aws:s3:::my-backup-bucket/*"
+            ]
+          }]
         }
         ```
       </Step>
@@ -394,7 +414,7 @@ Database backups are off by default. When enabled, a scheduled backup job runs i
   </Tab>
 </Tabs>
 
-Media uploads are not part of the database backup. The uploads volume set takes a final snapshot when it is deleted (retained for 7 days), and you can snapshot it yourself at any time:
+Media uploads are not part of the database backup. The uploads volume set is snapshotted daily at 3am UTC and each snapshot is kept for 7 days (`volumeset.snapshots.schedule` and `retentionDuration`; the schedule is a 5-field cron in UTC with a single fixed minute, at most hourly, and `""` turns it off). Deleting the volume set also takes a final snapshot, and you can snapshot it yourself at any time:
 
 ```bash
 cpln volumeset snapshot create RELEASE_NAME-listmonk-uploads --gvc GVC_NAME --snapshot-name NAME
@@ -516,7 +536,61 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 ### Upgrading from 1.6.0 or earlier
 
-1.6.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. listmonk itself restarts as on any upgrade, which is the longer interruption, because its single replica stops before the new one serves; a few writes on already-open database connections can also fail right after the leader change. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.8` tag: tags `0.1` to `0.7` are refused at render. listmonk does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. Single-instance mode (`postgres`) is unchanged.
+1.6.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. listmonk itself restarts as on any upgrade, which is the longer interruption, because its single replica stops before the new one serves; a few writes on already-open database connections can also fail right after the leader change. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.9` tag (2.0.0 runs `0.9`): tags `0.1` to `0.7` are refused at render. listmonk does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. 1.6.1 left single-instance mode unchanged; for 2.0.0 see [Upgrading from 1.x](#upgrading-from-1-x).
+
+### Upgrading from 1.x
+
+**Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with; new HA releases start on PostgreSQL 18. Moving an existing cluster to 18 is a copy into a new release: see [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. With AWS backups, first update the bucket's IAM policy to the action list under [Backing Up](#backing-up): the HA backup identity no longer carries `aws::ReadOnlyAccess`, so with the old policy the backups fail.
+
+**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, listmonk cannot reach its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side** (listmonk gets a new endpoint; sending and subscriptions pause during the copy):
+
+1. Install this version as a NEW release in the same GVC with the **same** `admin.secretName` and `postgres.config.credentialsSecretName`, and the same `rootUrl`. listmonk initializes an empty database in it.
+2. Copy the uploaded media (the Media page's files, on the uploads volume) through your machine while the old listmonk is still running (do this in a quiet window: a file uploaded after this step is not copied):
+
+   The files travel in 8 MB pieces, each checked against its checksum, because `cpln workload exec` can cut off long output without reporting an error. The old container needs free space in `/tmp` for one compressed copy of the files.
+
+   ```bash
+   OLD=OLD_RELEASE-listmonk NEW=NEW_RELEASE-listmonk GVC=GVC_NAME C=listmonk
+   # pack the files in the old container, split them, and list each piece's checksum
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c \
+     'cd /listmonk/uploads && tar czf /tmp/copy.tgz --exclude="./.*" . && cd /tmp && split -b 8m copy.tgz copypart. && rm copy.tgz && md5sum copypart.*; sleep 3' > copyparts.md5
+   # fetch each piece until its checksum matches (the trailing sleep lets all output arrive)
+   mkdir -p ./copyparts
+   while read -r sum name; do
+     until [ -f "./copyparts/$name" ] && [ "$(openssl md5 < "./copyparts/$name" | awk '{print $NF}')" = "$sum" ]; do
+       cpln workload exec $OLD --gvc $GVC --container $C -- sh -c "base64 /tmp/$name; sleep 5" </dev/null | base64 -d > "./copyparts/$name"
+     done
+   done < copyparts.md5
+   # upload the pieces, then unpack them only if every piece arrived intact
+   for f in ./copyparts/copypart.* ./copyparts.md5; do cpln cp "$f" "$NEW:/tmp/$(basename "$f")" --gvc $GVC --container $C; done
+   cpln workload exec $NEW --gvc $GVC --container $C -- sh -c \
+     'cd /tmp && md5sum -c copyparts.md5 && cat copypart.* | tar xzf - -C /listmonk/uploads && rm -f /tmp/copypart.* /tmp/copyparts.md5; sleep 3'
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c 'rm -f /tmp/copypart.* /tmp/copyparts.md5'
+   ```
+
+   If `md5sum -c` reports a piece as `FAILED`, nothing was unpacked: delete that piece from `./copyparts`, then run the fetch loop and the last three commands again.
+
+3. Stop the old release's listmonk (`cpln workload stop OLD_RELEASE-listmonk --gvc GVC_NAME`; the database keeps running). Only one listmonk may run on a database, and this also stops writes and campaign sends.
+4. Replace the new release's database with the old one, from inside the new database container. The PostgreSQL 19 `pg_dump` reads the old server, and `--clean --if-exists` first drops what the new listmonk created (its schema, settings and the `pgcrypto` extension):
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+   ```
+
+5. Run `cpln workload force-redeployment NEW_RELEASE-listmonk --gvc GVC_NAME` so listmonk reloads its settings, and log in with your existing users (the copied database brings them). The copied settings still hold the old release's root URL, so subscriber and email links point at the old endpoint: set **Admin → Settings → General → Root URL** to the new endpoint, or move your custom domain to the new release. Check your lists, campaigns and media, then uninstall the old release.
 
 ### Rotating the Database Password
 
@@ -637,6 +711,8 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 - **No mail is delivered until SMTP is configured** in **Settings → SMTP**. Starting a campaign before that is not an error — it finishes with nothing sent.
 - **Keep `publicAccess` enabled for subscriber-facing pages to work,** and keep the Root URL equal to the address subscribers use — see [Root URL](#root-url).
 - **Use `/health` for external health checks**, not `/api/health`, which requires an authenticated session.
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading from 1.6.1 or earlier turns on daily uploads-volume snapshots.** Set `volumeset.snapshots.schedule: ""` to keep them off.
 - **Data lives on the volume sets and survives redeploys and upgrades; `cpln helm uninstall` deletes them** — all lists, subscribers, campaigns, and media go with the release. Enable [backups](#backing-up) for production data.
 
 ## External References

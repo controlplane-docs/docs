@@ -20,7 +20,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-temporal` | Temporal server (standard, `replicas` replicas, default 1, no volume). Each replica runs a `temporal` container (frontend, history, matching and worker services in one process; gRPC on `7233`, HTTP API on `7243`) and an `admin` sidecar that migrates the schema and serves the `temporal` CLI | — |
 | Workload | `RELEASE_NAME-temporal-ui` | Temporal Web UI on port `8080` (standard, 1 replica) | `ui.enabled: false` removes it |
 | Identity & Policy | `RELEASE_NAME-temporal-identity`, `RELEASE_NAME-temporal-policy` | Server identity with `reveal` on exactly the database credentials secret. With archival on, the identity is also bound to your AWS cloud account and bucket-scoped IAM policy. The UI has no identity because it mounts no secrets | — |
-| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL cluster (stateful, 3 replicas) | HA mode (default) |
+| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL cluster (stateful, 3 replicas; PostgreSQL 18 for a new cluster) | HA mode (default) |
 | Workload | `RELEASE_NAME-etcd` | etcd consensus store for Patroni (stateful, 3 replicas) | HA mode |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint Temporal connects through (standard, 2 replicas) | HA mode |
 | Volume Set | `RELEASE_NAME-postgres-ha-vs`, `RELEASE_NAME-etcd-vs` | 10 GiB `ext4` per replica | HA mode |
@@ -28,7 +28,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Secret | `RELEASE_NAME-patroni-startup`, `RELEASE_NAME-postgres-proxy-startup`, `RELEASE_NAME-etcd-startup`, `RELEASE_NAME-wal-g-backup-script` | Opaque startup scripts for the HA subchart | HA mode |
 | Workload | `RELEASE_NAME-postgres-ha-backup` | Scheduled `pg_dumpall` cron job | `postgresHA.backup.enabled: true` with `mode: logical` |
 | Secret | `RELEASE_NAME-postgres-config` | Non-sensitive backup settings (bucket, region or endpoint) | `postgresHA.backup.enabled: true` |
-| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL (stateful, 1 replica) | `postgres.enabled: true` |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 19 (stateful, 1 replica) | `postgres.enabled: true` |
 | Volume Set | `RELEASE_NAME-pg-vs` | 10 GiB `ext4` | `postgres.enabled: true` |
 | Identity & Policy | `RELEASE_NAME-pg-identity`, `RELEASE_NAME-pg-policy` | Subchart identity with `reveal` on the credentials secret | `postgres.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-backup` | Scheduled `pg_dumpall` cron job | `postgres.backup.enabled: true` |
@@ -70,7 +70,7 @@ Install with the name of the database credentials secret you created. Nothing el
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/temporal \
-  --version 2.1.0 --gvc GVC_NAME \
+  --version 3.0.0 --gvc GVC_NAME \
   --set postgresHA.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
 
@@ -248,7 +248,7 @@ Exactly one of `postgresHA` and `postgres` must be enabled; the chart refuses to
 ```yaml
 postgresHA:
   enabled: true
-  image: controlplanecorporation/patroni-postgres:0.8 # pgvector 0.8.7 (CVE-2026-103484); tags 0.1-0.7 are refused
+  image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters (bundles 14-18); tags 0.1-0.7 are refused (CVE-2026-103484)
   config:
     # REQUIRED PREREQUISITE SECRET (HA mode) — CREATE IT BEFORE YOU INSTALL. If
     # it does not exist the deployment WEDGES silently and looks like a platform
@@ -269,7 +269,7 @@ postgresHA:
       cpu: 100m
       memory: 512Mi # 128Mi OOMKills wal-g mid-backup
     logical:
-      image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0
+      image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0 # backs up PostgreSQL 17 and 18 clusters
       schedule: "0 2 * * *"
     walg:
       intervalSeconds: 21600
@@ -304,6 +304,7 @@ Enable this block and disable `postgresHA` for a lighter non-HA deployment.
 ```yaml
 postgres:
   enabled: false
+  image: postgres:19 # new installs; a release upgraded from 2.x keeps postgres:18, its data's major (Upgrading from 2.x)
   config:
     # REQUIRED PREREQUISITE SECRET (single-instance mode) — the same kind of
     # `dictionary` secret as postgresHA.config.credentialsSecretName above
@@ -315,7 +316,7 @@ postgres:
 
   backup: # optional database backups (Postgres 17+) — see README storage setup
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *"
     resources:
       cpu: 100m
@@ -706,8 +707,8 @@ Temporal supports upgrading **one minor version at a time**. Every 1.x release o
   <Step title="Upgrade to Temporal 1.32">
     Run the same command without the two `--set` values; the chart defaults are 1.32.1.
   </Step>
-  <Step title="Upgrade to 2.1.0">
-    Follow [Upgrading from 2.0.0](#upgrading-from-2-0-0).
+  <Step title="Upgrade to this version">
+    Follow [Upgrading from 2.0.0](#upgrading-from-2-0-0) and then [Upgrading from 2.x](#upgrading-from-2-x).
   </Step>
 </Steps>
 
@@ -737,7 +738,75 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 ### Upgrading from 2.1.0 or earlier
 
-2.1.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. Temporal itself restarts without a gap, but its API is briefly unavailable while the database leader changes; running workflows and schedules continue. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.8` tag: tags `0.1` to `0.7` are refused at render. Temporal does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. Single-instance mode (`postgres`) is unchanged.
+2.1.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. Temporal itself restarts without a gap, but its API is briefly unavailable while the database leader changes; running workflows and schedules continue. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.9` tag: tags `0.1` to `0.7` are refused at render. Temporal does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. Single-instance mode (`postgres`) is unchanged here; for 3.0.0 see [Upgrading from 2.x](#upgrading-from-2-x).
+
+### Upgrading from 2.x
+
+**HA mode (the default)** moves to the `postgres-highly-available` 3.0.0 template. New clusters run PostgreSQL 18; an existing cluster keeps PostgreSQL 17 in place, because the new image (`controlplanecorporation/patroni-postgres:0.9`) bundles PostgreSQL 14 to 18 and each member runs the version of its data directory. The upgrade needs no pin. What changes:
+
+- The database members restart one after another onto the new image (and the latest 17 minor release), so the Temporal API is briefly unavailable while the leader changes; running workflows and schedules continue.
+- If your values set `postgresHA.image`, use the `0.9` tag (`0.8` also keeps a 17 cluster running); tags `0.1` to `0.7` are refused at render.
+- The default logical backup image moves to `postgres-backup:18.2.0`, which backs up 17 and 18 clusters.
+- The backup identity no longer carries `aws::ReadOnlyAccess`. With AWS backups, **check that your IAM policy grants the action list in [Backing Up](#backing-up) before upgrading.**
+- With archival on, the server identity no longer attaches `cpln-connector`; it uses only your bucket-scoped IAM policy.
+
+To move an existing HA cluster to PostgreSQL 18, copy both Temporal databases into a new release: see [Moving the data to a new release](#moving-the-data-to-a-new-release) below.
+
+**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 2.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `cpln workload get-deployments RELEASE_NAME-postgres --gvc GVC_NAME` then stays not ready, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/temporal --version 3.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+To move a single-instance database to PostgreSQL 19, use the same procedure.
+
+#### Moving the data to a new release
+
+Temporal keeps everything in two databases, `temporal` and `temporal_visibility`, and both must be copied. The new release gets a new endpoint, so workers and clients move to `NEW_RELEASE-temporal.GVC_NAME.cpln.local:7233`. The Temporal API is down during the copy; running workflows, timers and schedules continue from where they were afterwards.
+
+1. **Install this version as a NEW release** in the same GVC and database mode, with the same values as the old one: the same `historyShards` (the copied data keeps its shard count) and the same database credentials secret (`postgresHA.config.credentialsSecretName` or `postgres.config.credentialsSecretName`). In single-instance mode leave `postgres.image` at the default `postgres:19`; in HA mode leave `postgresHA.image` at the `0.9` default. With WAL-G backups, give the new release a different `backup.*.prefix`.
+2. **Once `NEW_RELEASE-temporal` is ready, stop both servers**, so nothing writes to either database: `cpln workload stop NEW_RELEASE-temporal --gvc GVC_NAME` and `cpln workload stop OLD_RELEASE-temporal --gvc GVC_NAME`.
+3. **Replace the new release's empty databases with copies of the old ones.** Single-instance mode, from inside the new PostgreSQL container:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'export PGPASSWORD="$POSTGRES_PASSWORD"
+      for db in temporal temporal_visibility; do
+        psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -q \
+          -c "DROP DATABASE \"$db\" WITH (FORCE)" -c "CREATE DATABASE \"$db\" OWNER \"$POSTGRES_USER\"" &&
+        pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$db" |
+          psql -U "$POSTGRES_USER" -d "$db" -v ON_ERROR_STOP=1 -q >/dev/null || exit 1
+      done
+      echo COPIED'
+   ```
+
+   HA mode, from inside a new Patroni member, through both releases' HAProxy endpoints:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres-ha --gvc GVC_NAME --container patroni-postgres -- bash -c \
+     'N=NEW_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local; O=OLD_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local
+      for db in temporal temporal_visibility; do
+        psql -h "$N" -d postgres -v ON_ERROR_STOP=1 -q \
+          -c "DROP DATABASE \"$db\" WITH (FORCE)" -c "CREATE DATABASE \"$db\"" &&
+        pg_dump -h "$O" -d "$db" | psql -h "$N" -d "$db" -v ON_ERROR_STOP=1 -q >/dev/null || exit 1
+      done
+      echo COPIED'
+   ```
+
+   Both print `COPIED` once the two databases are in. On an error they stop at once; run the command again, as it starts each database over.
+4. **Start the new server** (`cpln workload start NEW_RELEASE-temporal --gvc GVC_NAME`). Once it is ready, check that your workflows came across:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-temporal --gvc GVC_NAME --container admin -- temporal workflow list -n default
+   ```
+
+5. **Point your workers and clients at `NEW_RELEASE-temporal.GVC_NAME.cpln.local:7233`.** Then uninstall the old release; this deletes its volumes, so take a backup of it first if you want one to fall back on.
 
 ### Rotating the Database Password
 
@@ -937,6 +1006,7 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 
 ## Important Notes
 
+- **3.0.0 moves new databases to PostgreSQL 18 (HA, the default) and 19 (single-instance).** An existing HA cluster keeps PostgreSQL 17 with no action. A single-instance release from 2.x keeps PostgreSQL 18 only with `postgres.image: postgres:18` in its values; without it the database refuses to start and leaves the data untouched. See [Upgrading from 2.x](#upgrading-from-2-x).
 - **Create the database credentials secret before installing**, with `database` set to `temporal`. A missing secret wedges the deployment with zero log lines; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-temporal --gvc GVC_NAME -o yaml` names it.
 - **Editing the credentials secret does not change the database password** — run `ALTER ROLE` first, then force-redeploy Temporal; in HA mode move the leader first ([Rotating the Database Password](#rotating-the-database-password)).
 - **Upgrade Temporal one minor version at a time**, and back up through the database backup first. A skipped minor is refused; see [Upgrading from 1.x](#upgrading-from-1-x).
