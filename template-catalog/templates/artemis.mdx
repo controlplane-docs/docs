@@ -1,13 +1,13 @@
 ---
 title: Artemis
 icon: /template-catalog/templates/icons/artemis.png
-description: Deploy Apache Artemis on Control Plane using the Template Catalog. A JMS, AMQP 1.0, MQTT, STOMP and OpenWire message broker as one broker, a primary and backup pair in one location, or a mirrored pair across two locations. Needs an existing GVC and a credentials secret.
-keywords: ['activemq', 'activemq artemis', 'activemq alternative', 'jms', 'jakarta messaging', 'amqp 1.0', 'mqtt', 'stomp', 'openwire', 'message broker', 'message queue', 'broker mirroring', 'disaster recovery', 'multi-region', 'rabbitmq alternative']
+description: Deploy Apache Artemis on Control Plane using the Template Catalog. A JMS, AMQP 1.0, MQTT, STOMP and OpenWire message broker as one broker, replicated pairs with ZooKeeper in one location, or a mirror across two locations. Needs an existing GVC and a credentials secret.
+keywords: ['activemq', 'activemq artemis', 'activemq alternative', 'jms', 'jakarta messaging', 'amqp 1.0', 'mqtt', 'stomp', 'openwire', 'message broker', 'message queue', 'broker replication', 'broker mirroring', 'high availability', 'disaster recovery', 'multi-region', 'rabbitmq alternative']
 ---
 
 ## Overview
 
-Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0) message broker for JMS, AMQP 1.0, MQTT, STOMP and OpenWire clients. This template runs it in one of three shapes: a single broker in one location, a primary and a backup broker sharing a volume in one location (`ha.enabled`), or one broker in each of two locations kept in sync by a two-way asynchronous mirror, either active-passive (one location serves clients and the other takes over when it is down) or active-active (both serve clients).
+Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0) message broker for JMS, AMQP 1.0, MQTT, STOMP and OpenWire clients. This template runs it in one of three shapes: a single broker in one location; replication pairs in one location, where each write is copied to a backup broker before the client is told it is stored and a bundled ZooKeeper ensemble decides which broker of a pair serves; or one broker in each of two locations kept in sync by a two-way asynchronous mirror, either active-passive (one location serves clients and the other takes over when it is down) or active-active (both serve clients). Replication and the mirror cannot be combined.
 
 <Note>
 **This template does not create a GVC.** It deploys into a GVC you already have, in the locations you list in `locations`. With two locations, both must already be locations of that GVC. A listed location the GVC does not have simply starts nothing.
@@ -17,39 +17,67 @@ Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-artemis` | Artemis broker on the official `apache/artemis` image (stateful, one broker per listed location; two brokers with `ha.enabled`) | — |
-| Volume Set | `RELEASE_NAME-artemis-vs` | Broker configuration and message journal at `/var/lib/artemis-instance`, with daily snapshots (a shared volume with no snapshots when `ha.enabled`) | — |
+| Workload | `RELEASE_NAME-artemis` | Artemis broker on the official `apache/artemis` image (stateful, one broker per listed location, or 2 x `replication.pairs` brokers with replication) | — |
+| Volume Set | `RELEASE_NAME-artemis-vs` | One volume per broker holding the message journal, with daily snapshots | — |
 | Identity | `RELEASE_NAME-artemis-identity` | Identity bound to the workload | — |
-| Policy | `RELEASE_NAME-artemis-policy` | Grants the identity `reveal` on exactly your credentials secret | — |
-| Policy | `RELEASE_NAME-artemis-gvc-policy` | Grants `view` on the install GVC so each broker can check at start that its peer's location exists | Two locations |
+| Policy | `RELEASE_NAME-artemis-policy` | Grants the identity `reveal` on exactly the secrets the brokers read | — |
+| Policy | `RELEASE_NAME-artemis-gvc-policy` | Grants `view` on the install GVC so each broker can check its peer's location or read the GVC for external access | Two locations or `externalAccess.enabled: true` |
+| Workload | `RELEASE_NAME-zookeeper` | ZooKeeper ensemble (3 or 5 servers) that holds one lock per broker pair | `replication.enabled: true` |
+| Volume Set | `RELEASE_NAME-zookeeper-vs` | ZooKeeper data volumes | `replication.enabled: true` |
+| Identity | `RELEASE_NAME-zookeeper-identity` | Identity bound to the ZooKeeper workload | `replication.enabled: true` |
+| Policy | `RELEASE_NAME-zookeeper-policy` | Grants the ZooKeeper identity `reveal` on its secret | `replication.enabled: true` |
+| Domain | your `externalAccess.publicAddress` | One TLS hostname per broker on port 61616 | `externalAccess.enabled: true` |
 
 ## Prerequisites
 
 <Steps>
   <Step title="Create the credentials secret">
-    A [dictionary secret](/guides/create-secret/dictionary) with the broker's admin login. It is the web console login, the login your clients use and, with two locations, the login the mirror uses between them. Use a hex password (no spaces, quotes or backslashes):
+    A [dictionary secret](/guides/create-secret/dictionary) with the broker's admin login. It is the web console login and the login your clients and, with replication, the brokers themselves use. Use a hex password (no spaces, quotes or backslashes):
 
     ```bash
-    cpln secret create-dictionary --name SECRET_NAME \
+    cpln secret create-dictionary --name CREDENTIALS_SECRET_NAME \
       --entry username=admin \
       --entry password="$(openssl rand -hex 24)"
     ```
 
-    Set `credentialsSecretName` to this name. Read the login back with `cpln secret reveal SECRET_NAME -o yaml`.
+    Set `credentialsSecretName` to this name. Read the login back with `cpln secret reveal CREDENTIALS_SECRET_NAME -o yaml`.
+  </Step>
+  <Step title="Two locations only, create the mirror secret">
+    The mirror logs in to the other location with its own username, not the admin's:
+
+    ```bash
+    cpln secret create-dictionary --name MIRROR_SECRET_NAME \
+      --entry username=mirror \
+      --entry password="$(openssl rand -hex 24)"
+    ```
+
+    Set `mirror.credentialsSecretName` to this name.
+  </Step>
+  <Step title="Replication only, create the ZooKeeper secret">
+    The brokers log in to ZooKeeper with `username` and `password`, and the ZooKeeper servers share `quorumPassword`:
+
+    ```bash
+    cpln secret create-dictionary --name ZOOKEEPER_SECRET_NAME \
+      --entry username=artemis \
+      --entry password="$(openssl rand -hex 24)" \
+      --entry quorumPassword="$(openssl rand -hex 24)"
+    ```
+
+    Set `zookeeper.credentialsSecretName` to this name.
   </Step>
   <Step title="Know your GVC's locations">
-    Set `locations` to the location or locations your GVC already has. The chart default `aws-us-east-1` is a placeholder; if your GVC lacks it, nothing runs and the deployment message reads `maxScale is set to 0`.
+    Set `locations` (and, with replication, `zookeeper.locations`) to the location your GVC already has. The chart default `aws-us-east-1` is a placeholder; if your GVC lacks it, nothing runs and the deployment message reads `maxScale is set to 0`.
   </Step>
 </Steps>
 
 <Warning>
-**Create the secret before installing.** A name pointing at a secret that does not exist installs "successfully" and then wedges silently: the workload never starts and `cpln logs` is empty. The only place the missing secret is named is `status.versions[].message`:
+**Create every secret before installing.** A name pointing at a secret that does not exist installs "successfully" and then wedges silently: the workload never starts and `cpln logs` is empty. The only place the missing secret is named is `status.versions[].message`:
 
 ```bash
 cpln workload get-deployments RELEASE_NAME-artemis --gvc GVC_NAME -o yaml
 ```
 
-Once the secret exists, force a redeployment:
+After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment`:
 
 ```bash
 cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME
@@ -58,12 +86,12 @@ cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME
 
 ## Installation
 
-Install with the credentials secret and your GVC's location. For two locations, add `--set 'locations[1].name=SECOND_LOCATION'`.
+Install with the credentials secret and your GVC's location. For two locations, add `--set 'locations[1].name=SECOND_LOCATION'` and `--set mirror.credentialsSecretName=MIRROR_SECRET_NAME`. For replication, add `--set replication.enabled=true`, `--set zookeeper.credentialsSecretName=ZOOKEEPER_SECRET_NAME` and `--set 'zookeeper.locations[0].name=LOCATION'`.
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/artemis \
-  --version 1.1.0 --gvc GVC_NAME \
-  --set credentialsSecretName=SECRET_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
+  --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set 'locations[0].name=LOCATION'
 ```
 
@@ -93,69 +121,85 @@ To install using another method, follow the instructions for it:
 
 ## Configuration
 
-### Locations
-
-```yaml
-# REQUIRED — list the location(s) of the GVC you install into (this chart never creates a GVC).
-# One entry: one broker. Two entries: one broker per location, kept in sync by a two-way
-# AMQP mirror. More than two is refused: mirroring more than two brokers duplicates messages.
-# The GVC's other locations run nothing.
-# A listed location the GVC does not have runs nothing — replace the example below.
-locations:
-  - name: aws-us-east-1
-#  - name: aws-us-west-2   # add a second location for a broker that survives a region loss
-```
-
 ### Credentials
 
 ```yaml
-# REQUIRED PREREQUISITE SECRET — CREATE IT BEFORE YOU INSTALL.
+# REQUIRED PREREQUISITE SECRET: create it before you install (dictionary: username, password)
 credentialsSecretName: my-artemis-credentials
 ```
 
 ### Application Users
 
-Give each application its own login instead of the admin one.
+Give each application its own login instead of the admin's. Each entry names a dictionary secret (`username` and `password`) created before you install, and the address patterns its user may send to and consume from.
 
 ```yaml
-applicationUsers: []
-#  - secretName: my-orders-producer
+applicationUsers: []  # per-application logins, limited to their addresses
+#  - secretName: my-orders-producer   # dictionary secret: username, password
 #    send: [orders.#]
 #  - secretName: my-orders-worker
 #    consume: [orders.#]
 ```
 
-Each entry is a `dictionary` secret with `username` and `password`, created before you install like the admin secret but with its own username, plus the address patterns its user may send to and consume from. Patterns are words separated by dots: `*` matches one word and `#` any number, so `orders.#` covers `orders.east` and `orders.eu.paris`. An application user may create the queues it sends to or consumes from. It is refused everything else: other addresses, deleting queues, the web console and management. Removing an entry revokes that login at the next broker start.
+Patterns are words separated by dots: `*` matches one word and `#` any number. An application user may create the queues it uses and is refused everything else, including the web console.
 
-```bash
-cpln secret create-dictionary \
-  --name my-orders-producer \
-  --entry username=orders-producer \
-  --entry password="$(openssl rand -hex 24)"
-```
-
-### High Availability
-
-One location only. Refused with two locations and with `publicAccess.enabled`. Choose it at install; it cannot be switched on or off for an existing release.
+### Locations
 
 ```yaml
-ha:
-  enabled: false  # true: a primary and a backup broker in your ONE location share a volume; the backup takes over in seconds
-                  # choose at install: changing it later is not supported, and messages do not carry over to a new release
+locations:
+  - name: aws-us-east-1
+#  - name: aws-us-east-2   # add a second location for a broker that survives a region loss
 ```
+
+One entry runs one broker, or the replication pairs. Two entries run one broker each, mirrored (not with replication). The GVC's other locations run nothing; a listed location the GVC does not have runs nothing.
+
+### Queues
+
+```yaml
+queues: []  # anycast queues created at start, e.g. [orders, invoices]
+```
+
+Queues are created on every broker at each start, so messages sent before a consumer connects are kept. With replication pairs, list every queue your applications use. A message sent to an address with no queue is dropped. Removing a name leaves the queue and its messages in place.
+
+### Replication
+
+One location only, and not with two locations or `publicAccess.enabled`. Choose it at install: it cannot be turned on or off for an existing release.
+
+```yaml
+# set replication.enabled: true for zero-loss in-location failover and rolling upgrades without an outage
+replication:
+  enabled: false  # true: brokers run in pairs that copy every write; a bundled ZooKeeper decides which serves. Choose at install
+  pairs: 1        # 1 to 4 pairs of 2 brokers; more pairs share the load. Scale up only
+
+zookeeper:
+  credentialsSecretName: my-artemis-zookeeper-credentials
+  locations:              # REQUIRED with replication: the same location as `locations`
+    - name: aws-us-east-1
+  replicas: 3             # 3 (survives 1 server down) or 5 (survives 2)
+  multiZone: false        # NEVER turn it off once on
+```
+
+Replication runs `2 x pairs` brokers: replica `2p` and `2p+1` form pair `p`. In each pair one broker serves and the other is its backup. The pairs form one cluster that moves messages to the pair where their consumer is connected.
 
 ### Mirror
 
 Applies to two locations only.
 
 ```yaml
-# Two locations only (ignored with one):
 mirror:
+  credentialsSecretName: ""  # e.g. my-artemis-mirror-credentials
   mode: active-passive        # active-passive: the primary serves clients, the other location takes over when it is down
                               # active-active: both locations serve clients (consume each queue in one location only)
   primary: ""                 # active-passive: the location that serves clients; "" = the first entry in `locations`
   takeoverSeconds: 60         # active-passive: how long the primary broker must be unreachable before the other location opens
   catchUpTimeoutSeconds: 180  # a restarted broker opens client ports once caught up from its peer, or after this long
+```
+
+`mirror.credentialsSecretName` is required with two locations.
+
+### Zones
+
+```yaml
+multiZone: false  # spread the brokers across the location's zones; check the location supports it; NEVER turn it off once on
 ```
 
 ### Image and Resources
@@ -165,15 +209,15 @@ image: apache/artemis:2.57.0  # official image; runs as uid 1001
 
 resources:
   cpu: 1000m
-  memory: 2Gi  # Mi or Gi, at least 1Gi; the JVM heap is half of this
+  memory: 2Gi  # per broker, Mi or Gi, at least 1Gi; the JVM heap is half of this
 ```
 
 ### Storage
 
 ```yaml
 volumeset:
-  capacity: 10  # GiB per broker (minimum 10); with ha.enabled one shared volume holds both brokers' data
-  snapshots:                # not taken with ha.enabled (shared volumes have no snapshots)
+  capacity: 10  # GiB per broker (minimum 10); with replication a broker also keeps up to 2 old journal copies — size for 3x your backlog
+  snapshots:
     schedule: "0 3 * * *"   # daily at 3am UTC; at most hourly; "" turns them off
     retentionDuration: 7d   # how long each snapshot is kept
   autoscaling:
@@ -188,29 +232,47 @@ volumeset:
 ```yaml
 internalAccess:
   type: same-gvc  # options: same-gvc, same-org, workload-list
-  workloads: []   # for workload-list: //gvc/GVC_NAME/workload/NAME — this release's broker is added automatically
+  workloads: []   # for workload-list: //gvc/GVC_NAME/workload/NAME — this release's brokers are added automatically
 
 publicAccess:
-  enabled: false  # true publishes the web console (8161) over HTTPS; message ports always stay internal
+  enabled: false  # true publishes the web console (8161) over HTTPS; not available with replication
 ```
+
+### External Access
+
+Gives every broker its own TLS hostname on port 61616 through the GVC's dedicated load balancer, for clients outside Control Plane.
+
+```yaml
+externalAccess:
+  enabled: false     # true: each broker reachable from outside Control Plane over TLS on 61616; needs the GVC's DEDICATED LOAD BALANCER
+  publicAddress: ""  # a domain you control, e.g. artemis.example.com; brokers answer at RELEASE-artemis-N-LOCATION.<publicAddress>
+  inboundAllowCIDR:  # who may connect (also opens the web console at the workload's public endpoint, login required)
+    - 0.0.0.0/0
+```
+
+1. Enable the GVC's dedicated load balancer (Configure domain, then dedicated load balancing) and verify your domain's apex in Control Plane.
+2. Install with `externalAccess.enabled: true` and `publicAddress`. The chart creates a domain resource with one hostname per broker.
+3. At your DNS provider, create a CNAME per broker, `RELEASE_NAME-artemis-N-LOCATION.PUBLIC_ADDRESS`, to the target the domain's status lists, plus the `_acme-challenge` CNAME it shows. Clients connect with TLS.
+
+External access opens the workload's firewall to `inboundAllowCIDR`, so the web console at the canonical endpoint is reachable from those ranges too (login required). Uninstall deletes the domain resource; your DNS records stay.
 
 ## Connecting
 
-Log in with the `username` and `password` from your credentials secret (`cpln secret reveal SECRET_NAME -o yaml`). `LOCATION` is one of your listed locations.
+Log in with an application user's secret, or the admin's (`cpln secret reveal CREDENTIALS_SECRET_NAME -o yaml`). `LOCATION` is one of your listed locations.
 
 | What | Address | Notes |
 |---|---|---|
-| All protocols (Core, AMQP, OpenWire, STOMP, MQTT) | `RELEASE_NAME-artemis.GVC_NAME.cpln.local:61616` | Reaches the broker in the client's own location |
-| AMQP 1.0 | `RELEASE_NAME-artemis.GVC_NAME.cpln.local:5672` | |
-| STOMP | `RELEASE_NAME-artemis.GVC_NAME.cpln.local:61613` | |
-| MQTT | `RELEASE_NAME-artemis.GVC_NAME.cpln.local:1883` | |
-| One location's broker | `replica-0.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616` | Use in failover URLs |
+| Single broker, all protocols | `RELEASE_NAME-artemis.GVC_NAME.cpln.local:61616` | AMQP also on `:5672`, STOMP `:61613`, MQTT `:1883`; reaches the broker in the client's own location |
+| Replication, AMQP (qpid-jms) | `failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616,amqp://replica-1.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1` | List every broker of every pair (`replica-2`, `replica-3` and so on) |
+| Replication, Core | `tcp://replica-N.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616` | The serving broker only; Core clients do not fail over across a pair, so use the AMQP URL for failover |
+| Two locations | `failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION_A.GVC_NAME.cpln.local:61616,amqp://replica-0.RELEASE_NAME-artemis.LOCATION_B.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1` | Primary first |
+| External access | `amqps://RELEASE_NAME-artemis-N-LOCATION.PUBLIC_ADDRESS:61616` | One hostname per broker |
 | Web console (private) | `http://localhost:8161/console` | After the port-forward below |
 | Web console (public) | `status.canonicalEndpoint` | From `cpln workload get RELEASE_NAME-artemis --gvc GVC_NAME -o yaml`; needs `publicAccess.enabled: true` |
 
-The message ports are reachable only from inside Control Plane, as `internalAccess` allows; they are never public. Port `61617` carries the mirror between locations; do not point clients at it.
+With replication, **do not connect to `RELEASE_NAME-artemis.GVC_NAME.cpln.local`**: it also reaches the backups, which refuse clients. The message ports are reachable only from inside Control Plane as `internalAccess` allows, except through external access. Port `61617` carries the mirror between locations; do not point clients at it.
 
-To check the broker is serving, tunnel to the console and log in:
+To check the broker is serving, tunnel to the console and log in. With replication, use `--replica RELEASE_NAME-artemis-N` to reach the serving broker.
 
 ```bash
 cpln port-forward RELEASE_NAME-artemis 8161:8161 --gvc GVC_NAME
@@ -236,12 +298,7 @@ With two locations, give every client both brokers in a failover URL, **primary 
 - **The plain name does not fail over.** `RELEASE_NAME-artemis.GVC_NAME.cpln.local` reaches the broker in the client's own location and does not move to the other location while that broker is down or, in active-passive mode, standing by. Clients that must keep working through a location outage use a failover URL, or you point them at the other location's broker.
 - Delivery is at least once: consumers that move on failover must tolerate a redelivered message.
 
-With `ha.enabled`, list the two brokers of your one location instead (`replica-0` and `replica-1`):
-
-```text
-failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616,amqp://replica-1.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1
-failover:(tcp://replica-0.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616,tcp://replica-1.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616)?randomize=false
-```
+With replication, use the AMQP `failover:` URL from the table above.
 
 ## Operations
 
@@ -279,30 +336,53 @@ A returning location made the primary instead also starts empty: it keeps its cl
 
 Adding a second location to a running single-broker release does not copy existing messages; only messages sent after the upgrade are mirrored. In active-passive mode, make the installed location the primary.
 
+### Removing a Pair
+
+The wizard refuses fewer pairs, because the last pair's messages would be stranded on its volumes. To remove pair `p` (always the highest), stop sending to it, let its consumers drain its queues (web console of its serving broker), then `cpln helm upgrade` with `replication.pairs` one lower. Its volumes are kept; delete them before adding the pair back if they still hold messages you no longer want.
+
+### Rotating the Admin Password with Replication
+
+The brokers of a release log in to each other with the admin credentials, so during a rollout a restarted broker with the new password cannot reach a broker still on the old one, and the rollout stops. To rotate:
+
+1. Update the password in the admin secret, then run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME`.
+2. When the rollout stops (a restarted replica logs `AMQ224058` and is not ready), stop the replica still on the old password, usually `RELEASE_NAME-artemis-0`:
+
+   ```bash
+   cpln workload replica stop RELEASE_NAME-artemis --replica-name RELEASE_NAME-artemis-0 --location LOCATION --gvc GVC_NAME
+   ```
+
+   It starts again with the new password and the brokers re-sync.
+3. Check that the new password logs in and the old one is refused.
+
+Stored messages are kept. Rotate the password and keep the username; a new username adds a second admin.
+
+### Upgrading from 1.1.0
+
+Version 2.0.0 changes two things for existing releases:
+
+- **`ha.enabled` is removed.** The 1.x shared-volume primary and backup is refused on upgrade, and upgrading a release that ran it in place is not supported. Keep such a release on 1.x, or install 2.0.0 as a **new** release against your existing GVC with `replication.enabled: true`, move producers to it, let consumers drain the old release, then uninstall the old one. Messages do not carry over on their own.
+- **Two locations need the mirror secret.** Create it (see Prerequisites) and set `mirror.credentialsSecretName` in the same upgrade; the upgrade is refused without it.
+
+Single and mirrored releases otherwise upgrade in place with `replication.enabled` left `false`. To get replication, install a new release.
+
 ### Scaling and Availability
 
-- **One location with `ha.enabled: true`**: `replica-0` (primary) and `replica-1` (backup) share one volume holding the journal, bindings, paging and large messages. The broker holding the lock serves clients; the other waits and takes over within seconds when the active broker stops. AMQP and OpenWire failover clients follow a takeover; Core-protocol clients do not. A message in flight during a takeover can be delivered again.
-- **Send speed**: with `ha.enabled`, every persistent write is synced to a shared network filesystem, so persistent sends are slower than to a single broker.
-- **Web console with `ha.enabled`**: it stays private, because the two brokers keep separate logins. Port-forward to the active broker:
-
-  ```bash
-  cpln port-forward RELEASE_NAME-artemis 8161:8161 --replica RELEASE_NAME-artemis-0 --gvc GVC_NAME
-  ```
-
-  Use `RELEASE_NAME-artemis-1` when that broker is the active one. The roles swap at every takeover; the active one is the replica on the newest line of `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-artemis"} |~ "AMQ221007|AMQ221010"' --since 24h` (log lines arrive a few minutes late). The waiting backup's console shows no queues, and a waiting primary has no console.
-- **Growing a volume**: changing `volumeset.capacity` does not resize an existing volume. Grow a live volume with:
+- **Single broker**: a restart is a short outage, and clients are refused until the broker is back.
+- **Replication**: when a serving broker stops, its backup takes over and every acknowledged message is kept. Brokers restart one at a time during upgrades, and a serving broker waits for a backup that is still copying its journal before it stops. Add pairs with `replication.pairs` (1 to 4) to share load; changing it restarts every broker in turn and the ZooKeeper servers, so clients are briefly interrupted.
+- **Two locations**: the mirror survives the loss of a location; see Takeover and Failback.
+- **Growing a volume**: changing `volumeset.capacity` does not resize an existing volume. Set `volumeset.autoscaling.enabled: true` to grow volumes as they fill, or grow a live volume with:
 
   ```bash
   cpln volumeset expand RELEASE_NAME-artemis-vs --gvc GVC_NAME --new-size NEW_SIZE_GIB --location LOCATION --volume-index 0
   ```
 
-- **Long outages**: while one location is down, the other broker keeps every message to copy to it, so its volume grows with traffic. Consider `volumeset.autoscaling`.
+- **Long outages**: while one location is down, the other broker keeps every message to copy to it, so its volume grows with traffic.
 
 ### Troubleshooting
 
 <AccordionGroup>
   <Accordion title="Workload never starts and cpln logs is empty">
-    The credentials secret does not exist. Create it, then run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME`. See the warning under [Prerequisites](#prerequisites).
+    A prerequisite secret does not exist. Create it; the deployment recovers on its own within about 10 minutes, or run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME`. See the warning under [Prerequisites](#prerequisites).
   </Accordion>
   <Accordion title="Deployment message reads maxScale is set to 0">
     A location in `locations` is not a location of your GVC. Correct the list and upgrade.
@@ -310,25 +390,36 @@ Adding a second location to a running single-broker release does not copy existi
   <Accordion title="FATAL - the mirror peer's location is not in GVC">
     With two locations, a new broker checks that its peer's location exists in the GVC and stops if it does not. Add the location to the GVC or fix the name in `locations`.
   </Accordion>
-  <Accordion title="Console tunnel returns 502 with ha.enabled">
-    The replica you forwarded to is the waiting primary, which has no console. Forward to the other replica.
+  <Accordion title="Nothing serves with replication and the log reads waiting for ZooKeeper quorum">
+    The brokers cannot reach the ZooKeeper ensemble or cannot log in to it. Check that `RELEASE_NAME-zookeeper` is ready and that `zookeeper.credentialsSecretName` names a secret with `username`, `password` and `quorumPassword`. A broker stops after 5 minutes without ZooKeeper and starts again by itself.
+  </Accordion>
+  <Accordion title="Quorum UNAVAILABLE and a broker stops serving">
+    ZooKeeper lost its majority. A serving broker stops rather than risk two brokers of a pair serving, and its pair resumes when the majority is back. Bring the ZooKeeper servers back.
+  </Accordion>
+  <Accordion title="A restarted replica logs AMQ224058 and never becomes ready">
+    The brokers are on different admin passwords after a rotation. Follow Rotating the Admin Password with Replication.
+  </Accordion>
+  <Accordion title="A broker stops with FATAL naming its volume">
+    The volume was written under the other layout: `replication.enabled` was turned on or off for an existing release. Set it back to its original value.
   </Accordion>
   <Accordion title="Messages sent from the web console disappear">
-    A message sent to an address with no queue is dropped. Clients that send to a queue name create it automatically; when you create an address in the console, also create its queue before sending to it.
+    A message sent to an address with no queue is dropped. List the queue under `queues`, or create it in the console before sending to it.
   </Accordion>
 </AccordionGroup>
 
 ## Important Notes
 
-- **Create the credentials secret first.** If the deployment already wedged, run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME` after creating it.
-- **Choose `ha.enabled` at install.** A volume set's type cannot change in place, so turning it on or off for an existing release is not supported; install a new release instead. Messages on the old release do not carry over.
-- **No more than two locations.** Mirroring more than two brokers duplicates messages.
+- **Create every secret first.** If the deployment already wedged, run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME` after creating it.
+- **Choose `replication.enabled` at install.** Turning it on or off for an existing release is not supported; install a new release instead.
+- **Never turn `multiZone` or `zookeeper.multiZone` off once it has been on.** The servers would move away from the zones that hold their volumes; the wizard refuses it.
+- **`replication.pairs` only grows.** To remove a pair, drain it first (see Removing a Pair).
+- **No more than two locations, and no replication with two locations.**
 - **Consume each queue in one location at a time** in active-active mode, and make consumers idempotent in both modes.
-- **An upgrade that changes the workload restarts the brokers in every location at the same time**, so clients are refused until they are back. With `ha.enabled` the two brokers restart one at a time instead.
-- **Rotating the secret**: the brokers apply it on every start, so run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME` after changing it. Rotate the password and keep the username; a new username adds a second admin and the old one keeps working.
+- **An upgrade that changes the workload restarts single and mirrored brokers at the same time**, so clients are refused until they are back. With replication they restart one at a time.
+- **A change that restarts the ZooKeeper servers** (a `zookeeper` setting, rotating `quorumPassword`, a ZooKeeper upgrade) makes each pair's serving broker hand over to its backup. Acknowledged messages are kept and clients on the AMQP `failover:` URL reconnect on their own.
+- **Replication needs spare disk.** Each broker keeps up to two copies of an older journal after it re-syncs; size `volumeset.capacity` for about 3 times your largest backlog.
+- **Rotating a secret**: the brokers apply it on every start, so run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME` after changing it (with replication, follow Rotating the Admin Password with Replication). Rotate the password and keep the username.
 - **A message sent to an address with no queue is dropped.**
-- **Every pattern in `applicationUsers` also gives the admin full access** to the addresses it matches, so the admin, the web console and the mirror keep working on them.
-- **Application user secrets are applied on every start.** After rotating one, or adding or removing an entry, run `cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME` if the upgrade did not restart the brokers. A secret whose username is the admin's, or another application's, is skipped and logged as `ERROR`.
 - Changes to `internalAccess` and `publicAccess` take a few minutes to apply and restart the brokers.
 
 ## External References
