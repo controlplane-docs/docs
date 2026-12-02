@@ -103,6 +103,7 @@ Missing any one = silent runtime failure. The #1 support issue.
 - **Own org's registry** in workload specs: `//image/NAME:TAG`. The hostname `<own-org>.registry.cpln.io` is only for `docker login`/`push`, never in workload specs.
 - **Cross-org pull**: `<other-org>.registry.cpln.io/NAME:TAG`.
 - Images must be `linux/amd64`. `cpln image build --push` defaults to this, and `--remote` always builds it. Wrong platform = `exec format error` at runtime.
+- A workload port with no `protocol` is `http`. Set `protocol: tcp` for server-first protocols such as MySQL and NATS.
 - The workload spec `port` must match the port the container actually listens on, or health checks fail.
 
 ### 4. Firewall defaults — everything is denied
@@ -486,7 +487,7 @@ For Terraform / Pulumi / Kubernetes Operator deployment patterns, fetch the rele
 
 ## Networking and load balancers
 
-**Firewall defaults** (covered in guardrail #4): internal `none`, external inbound and outbound disabled. Blocked > allowed; CIDR > hostname; hostname egress = ports 80/443/445 only (override with `outboundAllowPort`); hostnames support `*.example.com` wildcards.
+**Firewall defaults** (covered in guardrail #4): internal `none`, external inbound and outbound disabled. Blocked > allowed; CIDR > hostname; hostname egress = ports 80/443/445 only (override with `outboundAllowPort`); no outbound IPv6 from workloads; hostnames support `*.example.com` wildcards.
 
 **Endpoints:**
 
