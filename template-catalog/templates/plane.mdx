@@ -28,7 +28,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL 18 cluster from the [postgres-highly-available](/template-catalog/templates/postgres-highly-available) template (stateful, `postgresHA.replicas` replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-etcd` | Consensus store for Patroni leader election (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint Plane connects through in HA mode (standard) | `postgresHA.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job that backs up the HA database to object storage | `postgresHA.backup.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job that backs up the HA database to object storage | `postgresHA.backup.enabled: true` with `mode: logical` |
 | Volume set | `RELEASE_NAME-pg-vs` | Single-instance PostgreSQL data directory | `postgres.enabled: true` (default) |
 | Volume set | `RELEASE_NAME-postgres-ha-vs`, `RELEASE_NAME-etcd-vs` | Per-replica Patroni and etcd data directories | `postgresHA.enabled: true` |
 | Volume set | `RELEASE_NAME-plane-redis-vs` | Redis data | — |
@@ -39,6 +39,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Policy | `RELEASE_NAME-plane-gvc-policy` | Grants that identity `view` on the install GVC so the scheduler can log a warning when the GVC has other locations | — |
 | Identity | `RELEASE_NAME-pg-identity` | Bound to the single-instance PostgreSQL and its backup job | `postgres.enabled: true` (default) |
 | Policy | `RELEASE_NAME-pg-policy` | Grants the PostgreSQL identity `reveal` on its credentials secret only | `postgres.enabled: true` (default) |
+| Secret | `RELEASE_NAME-patroni-startup`, `RELEASE_NAME-etcd-startup`, `RELEASE_NAME-postgres-proxy-startup`, `RELEASE_NAME-postgres-config`, `RELEASE_NAME-wal-g-backup-script` | The HA subchart's startup scripts and non-sensitive backup settings (contain no credentials) | `postgresHA.enabled: true` |
 | Identity / Policy | `RELEASE_NAME-postgres-ha-identity`, `RELEASE_NAME-postgres-ha-policy`, `RELEASE_NAME-etcd-identity`, `RELEASE_NAME-etcd-policy` | The HA subchart's own identities and policies | `postgresHA.enabled: true` |
 | Secret | `RELEASE_NAME-plane-caddyfile`, `RELEASE_NAME-plane-admin-nginx`, `RELEASE_NAME-plane-mq-conf` | Proxy, God Mode and RabbitMQ configuration files (contain no credentials) | — |
 
@@ -467,7 +468,7 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane --
 
    ```bash
    cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
-     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
    ```
 
 4. With the bundled object store (`storage.type: minio`), copy the attachments into the new one (replace `uploads` if you changed `storage.minio.bucket`). With `storage.type: s3` both releases use the same bucket, so skip this step.
@@ -487,18 +488,18 @@ To move a 1.x release to the highly available database instead, follow [Switchin
 
 Changing `postgres.enabled` / `postgresHA.enabled` on an existing release does not move the data: the new database starts empty, and the old one is deleted with its volumes. Move side by side instead, as in [Upgrading from 1.x](#upgrading-from-1-x): install a NEW release in the other mode with the same `secrets.name`, database credentials secret and storage settings, then do steps 2, 4 and 5 there, with this copy as step 3.
 
-To the HA database (from a single-instance release, including a 1.x one), run the copy in the old database container:
+To the HA database (from a single-instance release, including a 1.x one), run the copy in the old database container. This loads a PostgreSQL 19 dump into a PostgreSQL 18 server, which PostgreSQL does not guarantee; if the restore stops on an error, stay on the single-instance database.
 
 ```bash
 cpln workload exec OLD_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
-  'export PGPASSWORD="$POSTGRES_PASSWORD"; pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -h NEW_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+  'export PGPASSWORD="$POSTGRES_PASSWORD"; pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -h NEW_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
 ```
 
 To the single-instance database (from an HA release), run it in the new database container:
 
 ```bash
 cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
-  'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+  'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
 ```
 
 ### Rotating a Secret
@@ -569,7 +570,12 @@ RabbitMQ creates its user on first boot only, and PostgreSQL its user on first i
 
     - ``plane: `location` is required``, ``plane: `location` must be a single location NAME`` and ``plane: `location` must be a bare location NAME like`` `aws-us-east-1`: `location` is empty, a list, or a link form such as `//location/aws-us-east-1`.
     - ``plane: `locations` (plural) is not a key of this chart``: use the singular `location`.
-    - `plane: secrets.name is required`, `plane: redis.credentialsSecretName is required`, `plane: rabbitmq.credentialsSecretName is required`, `plane: postgres.config.credentialsSecretName is required` and `plane: storage.minio.credentialsSecretName is required with storage.type minio`: a prerequisite secret name is empty.
+    - `plane: secrets.name is required`, `plane: redis.credentialsSecretName is required`, `plane: rabbitmq.credentialsSecretName is required` and `plane: storage.minio.credentialsSecretName is required with storage.type minio`: a prerequisite secret name is empty.
+    - `plane: the database credentials secret name is required`: set `postgres.config.credentialsSecretName` (single-instance) or `postgresHA.config.credentialsSecretName` (HA) to the database credentials secret.
+    - `plane: enable exactly one database`: set exactly one of `postgres.enabled` and `postgresHA.enabled` to `true`.
+    - `plane: postgresHA.proxy.enabled must remain true`: Plane connects through the HAProxy leader endpoint; keep the proxy on.
+    - `plane: postgresHA.image is required`: set it to `controlplanecorporation/patroni-postgres:0.9`, or remove it from your values to use the default.
+    - `plane: postgresHA.image … carries a pgvector older than 0.8.7`: use the `0.9` tag (tags `0.1` to `0.7` are refused).
     - `plane: postgres.credentials is not a key of this chart`: database credentials are a secret, not values.
     - `plane: beat.replicas is not a key of this chart`: the scheduler is always one replica.
     - `plane: plane.replicas must be at least 1`, `plane: worker.replicas must be at least 1`, `plane: worker.concurrency must be at least 1` and `plane: plane.api.gunicornWorkers must be at least 1`: raise the value.
