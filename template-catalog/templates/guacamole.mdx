@@ -22,7 +22,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-guacamole` | Gateway: the `guacamole` web application (UI, REST API, and browser tunnel on port `8080`), the `guacd` protocol daemon, and a `schema-init` container that loads the database schema on first boot (standard, 1 replica) | — |
 | Workload | `RELEASE_NAME-postgres` | Bundled PostgreSQL from the [postgres](/template-catalog/templates/postgres) template — users, connections, connection parameters, permissions, and session history (stateful, 1 replica) | — |
 | Workload | `RELEASE_NAME-postgres-backup` | Cron job that dumps the database to object storage on a schedule | `postgres.backup.enabled: true` |
-| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL data directory; takes no scheduled snapshots; a final snapshot is taken when the volume set is deleted and kept 7 days. The gateway workload itself mounts no volume set | — |
+| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL 19 data directory; snapshotted daily at 03:00 UTC and kept 7 days (`postgres.volumeset.snapshots.*`); a final snapshot is also taken when the volume set is deleted. The gateway workload itself mounts no volume set | — |
 | Secret | `RELEASE_NAME-guacamole-start` | Opaque secret holding the start script of the `guacamole` container; contains no credential | — |
 | Secret | `RELEASE_NAME-guacamole-init` | Opaque secret holding the schema bootstrap script of the `schema-init` container; contains no credential | — |
 | Identity | `RELEASE_NAME-guacamole-identity` | Bound to the gateway workload; no cloud bindings | — |
@@ -100,7 +100,7 @@ Once both secrets exist, install from the marketplace registry, pointing `admin.
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/guacamole \
-  --version 1.1.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
@@ -201,7 +201,7 @@ The database is the [postgres](/template-catalog/templates/postgres) template as
 
 ```yaml
 postgres:
-  image: postgres:18 # also used by the schema-init container, so psql matches the server
+  image: postgres:19 # new installs; keep postgres:18 when upgrading a 1.x release. Also the schema-init container image
   config:
     credentialsSecretName: my-guacamole-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -216,6 +216,8 @@ postgres:
     schedule: "0 2 * * *" # daily at 02:00 UTC
     provider: aws # aws | gcp | minio
 ```
+
+The database volume is snapshotted daily at 03:00 UTC and each snapshot kept 7 days by default (`postgres.volumeset.snapshots.schedule` and `retentionDuration`; `""` turns the schedule off).
 
 <Note>
 PostgreSQL reads the credentials secret only when its data directory is first initialized, and a running workload keeps the values it started with. To change the password later, run `ALTER ROLE` first, then update the secret (export it with `cpln secret reveal SECRET_NAME -o yaml > secret.yaml`, change only `password`, and `cpln apply -f secret.yaml`), and right away force a redeployment of the gateway with `cpln workload force-redeployment RELEASE_NAME-guacamole --gvc GVC_NAME`. Do not redeploy the database: PostgreSQL reads the secret only when it is first initialized, so restarting it only adds downtime. Uninstalling the release deletes the volume set; reinstall to reset.
@@ -399,7 +401,7 @@ Scheduled backups of the bundled PostgreSQL are off by default. Enabling `postgr
 `postgres.backup.image` must match the PostgreSQL major version in `postgres.image`. If you move off the defaults, change both together. The full per-provider walkthrough lives on the [postgres](/template-catalog/templates/postgres) template page.
 </Note>
 
-The database dump does not include your admin secret, which lives in the secret you created. The PostgreSQL volume set `RELEASE_NAME-pg-vs` takes no scheduled [snapshots](/reference/volumeset); a final snapshot is taken when the volume set is deleted and kept 7 days.
+The database dump does not include your admin secret, which lives in the secret you created. The PostgreSQL volume set `RELEASE_NAME-pg-vs` is [snapshotted](/reference/volumeset) daily at 03:00 UTC and each snapshot is kept 7 days; a final snapshot is also taken when the volume set is deleted.
 
 ### Restoring a Backup
 
@@ -413,7 +415,7 @@ gunzip -c BACKUP_FILE.sql.gz | base64 | cpln workload exec RELEASE_NAME-postgres
 Two constraints make this a planned operation: the archive contains `CREATE ROLE` and `CREATE DATABASE` statements, so a straight replay collides with the `guacamole` database the schema-init container already created on first boot; and no user should be signed in while you drop and recreate that database before the replay — every session is cut when its rows disappear.
 
 <Warning>
-This restore path has not been exercised against this template end to end. Rehearse it on a throwaway release before you depend on it. Restoring from a volume set snapshot is likewise unverified here.
+Rehearse this restore on a throwaway release before you depend on it. Restoring from a volume set snapshot is not covered here.
 </Warning>
 
 ### Upgrading from 1.0.0
@@ -432,6 +434,33 @@ cpln secret create-dictionary --name RELEASE_NAME-guacamole-db \
 Then upgrade with `postgres.config.credentialsSecretName` set to that name and `postgres.credentials` removed. Your current values are in `postgres.credentials` of the 1.0.0 release, and also in the old secret (`cpln secret reveal my-guacamole-db-credentials -o yaml`, or the name you gave it) until the upgrade deletes it.
 
 The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), so expect a short database outage and dropped sessions; Guacamole reconnects by itself. The new version of a workload can also wait several minutes with `is not allowed to reveal the secret` in `get-deployments` while access to the new secret propagates; the previous version keeps serving meanwhile, and it clears by itself. The admin secret is unchanged.
+
+### Upgrading from 1.x
+
+New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Guacamole stays not ready without its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The `schema-init` sidecar runs the same image. The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/guacamole --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side.** Everything Guacamole keeps (users, connections, permissions and history) is in its one database, so the move is a single dump and restore. The gateway gets a new workload name, and remote sessions pause during the copy:
+
+1. Install this version as a NEW release in the same GVC with the **same** `admin.secretName` and `postgres.config.credentialsSecretName`.
+2. Stop the old release's gateway (`cpln workload stop OLD_RELEASE-guacamole --gvc GVC_NAME`; its database keeps running). This ends open sessions and stops writes.
+3. Replace the new release's database with the old one, from inside the new database container. The PostgreSQL 19 `pg_dump` reads the old server, `--clean --if-exists` first drops the objects both databases have (objects only the new database has stay), and `ON_ERROR_STOP` stops the copy at the first error instead of loading duplicate rows (if it stops on `cannot drop ... because other objects depend on it`, drop those objects in the new database and run it again):
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+   ```
+
+4. Run `cpln workload force-redeployment NEW_RELEASE-guacamole --gvc GVC_NAME`. Sign in with the accounts and passwords of the **old** release (the copied database replaces the new release's admin account, and passwords changed in the old UI carry over), check your connections, then point users at the new endpoint (`cpln port-forward NEW_RELEASE-guacamole ...`, or `publicAccess.enabled` on the new release) and uninstall the old release.
 
 ### Scaling and Availability
 
@@ -505,6 +534,8 @@ Rotating a secret the workload references does not restart it; the old value sta
 
 ## Important Notes
 
+- **Upgrading a 1.x release needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading from 1.x turns on daily snapshots of the database volume.** Those versions never scheduled any. Set `postgres.volumeset.snapshots.schedule: ""` to keep them off.
 - **Create both secrets before installing** — `admin.secretName` must name an existing dictionary secret with `username` and `password`, and `postgres.config.credentialsSecretName` one with `username`, `password` and `database`. A missing secret wedges the deployment silently; see [Prerequisites](#prerequisites) for the one command that shows the reason.
 - **The admin credentials are first-boot only.** Rotating the secret afterwards does not change your login. Change the password in the Guacamole UI instead.
 - **`guacadmin` / `guacadmin` is never valid here** — the stock account is replaced by yours before the web application starts.

@@ -19,7 +19,7 @@ This template does not create a GVC. It deploys into an existing GVC that you al
 |---|---|---|---|
 | Workload | `RELEASE_NAME-constructive` | GraphQL server (standard, 1 replica by default, up to 4) on port `3000`; each boot sets up the database roles and deploys your modules | — |
 | Workload | `RELEASE_NAME-postgres` | PostgreSQL 18 with PostGIS and pgvector (stateful, 1 replica) | — |
-| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL data volume | — |
+| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL data volume; snapshotted daily at 03:00 UTC and kept 7 days (`postgres.volumeset.snapshots.schedule`) | — |
 | Identity | `RELEASE_NAME-constructive-identity` | Workload identity for the GraphQL server | — |
 | Policy | `RELEASE_NAME-constructive-policy` | Grants the identity `reveal` on exactly your two prerequisite secrets | — |
 | Identity | `RELEASE_NAME-pg-identity` | Workload identity for PostgreSQL | — |
@@ -71,7 +71,7 @@ The required values are the names of the two secrets from [Prerequisites](#prere
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/constructive \
-  --version 1.0.0 --gvc GVC_NAME \
+  --version 1.1.0 --gvc GVC_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
   --set server.loginSecretName=LOGIN_SECRET_NAME
 ```
@@ -167,10 +167,11 @@ internalAccess: # which workloads can call the GraphQL API (there is no public a
 
 ```yaml
 # ─── Database: PostgreSQL with PostGIS and pgvector ───────────────────────────
-# Deploys the postgres template with Constructive's postgres-plus image (Postgres 18 +
-# PostGIS + pgvector), which Constructive's modules require.
+# Deploys the postgres template with Constructive's postgres-plus image (PostgreSQL 18 +
+# PostGIS + pgvector), which Constructive's modules require. Keep the image on PostgreSQL 18:
+# a data directory only opens with its own major (README, "Upgrading from 1.0.0").
 postgres:
-  image: constructiveio/postgres-plus@sha256:3708b89b001fbc7ca0f5fb5c7818135a6f1c1d4aae0d63cb7ca38aa0fe85a28e # tag 57d7be6: Postgres 18, PostGIS 3.6.4, pgvector 0.8.2
+  image: constructiveio/postgres-plus@sha256:65d49a6f76ede50d7716d16a0323662705c9194529fae8d5c0126715b3fd3a17 # tag 295c2ec: PostgreSQL 18.7, PostGIS 3.6.4, pgvector 0.8.7 (upstream publishes no PostgreSQL 19 build)
   config:
     # REQUIRED PREREQUISITE SECRET — CREATE IT BEFORE YOU INSTALL. A `dictionary` secret with
     # `username`, `password` and `database`. PostgreSQL initializes its superuser and database from
@@ -183,10 +184,19 @@ postgres:
     maxMemory: 1Gi
   volumeset:
     capacity: 10 # initial capacity in GiB (minimum is 10)
+    snapshots:
+      schedule: "0 3 * * *" # snapshots of the database volume, daily at 3am UTC, kept 7 days; "" turns them off
+  # How the database's major-version guard names its fix in the logs: this chart's values path, wizard field,
+  # README section and the image to pin. Leave as is.
+  upgradeHint:
+    imageKey: postgres.image
+    consoleField: "Upgrade > Database server > PostgreSQL image"
+    readme: 'README, "Upgrading from 1.0.0"'
+    pinImage: "constructiveio/postgres-plus@sha256:65d49a6f76ede50d7716d16a0323662705c9194529fae8d5c0126715b3fd3a17" # the PostgreSQL 18 image above
 
   backup: # pass-through to the postgres template's backup feature
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; backs up this PostgreSQL 18 server
     schedule: "0 2 * * *" # daily at 2am UTC
     resources:
       cpu: 100m
@@ -289,6 +299,18 @@ mc ilm rule ls ALIAS/BUCKET_NAME
 
 Lifecycle rules run in the background; objects are removed within about a day of reaching the age. The `Noncurrent` parts matter only on a versioned bucket, where expiry otherwise just adds a delete marker.
 
+### Upgrading from 1.0.0
+
+The database stays on PostgreSQL 18: upstream publishes `postgres-plus` only for PostgreSQL 17 and 18, so this version moves the default image to upstream's current PostgreSQL 18 build (PostgreSQL 18.7, PostGIS 3.6.4, pgvector 0.8.7) and a plain upgrade needs no action. The data directory stays in place, as for any PostgreSQL minor update, and the pgvector and PostGIS extensions keep working as installed. The Console upgrade wizard does the same: a release on the 1.0.0 default image moves to the new build, and an image you set yourself is kept (**Database server → PostgreSQL image**).
+
+A data directory only opens with its own PostgreSQL major, and a guard checks that before the server starts. With a `postgres.image` of another major, the server is not started, nothing on the volume changes, `RELEASE_NAME-postgres` stays not ready, the GraphQL server's boot stops while it waits for the database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+If you set your own `postgres.image`, keep it on the major its data was created with, and keep it in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values).
+
 ### Scaling and Availability
 
 GraphQL server replicas hold no state, so they are interchangeable: set `replicas: 2` (up to 4) to keep the API up through restarts and upgrades. PostgreSQL is a single instance, so a database restart interrupts the API at any replica count.
@@ -312,6 +334,8 @@ GraphQL server replicas hold no state, so they are interchangeable: set `replica
 
 ## Important Notes
 
+- **The bundled PostgreSQL is PostgreSQL 18.** Keep `postgres.image` on PostgreSQL 18 (or the major your data was created with): an image of another major refuses to start, with the data untouched. See [Upgrading from 1.0.0](#upgrading-from-1-0-0).
+- Upgrading from 1.0.0 turns on daily snapshots of the database volume (`postgres.volumeset.snapshots.schedule`); set it to `""` to keep them off.
 - `X-Actor-Id` is trusted as sent, and `X-Schemata` can name any schema the server login can read. Allow only workloads you trust in `internalAccess`; there is no public endpoint for this reason.
 - The server login is re-created on every start. To rotate its password, change `password` with `cpln secret edit LOGIN_SECRET_NAME`, then run `cpln workload force-redeployment RELEASE_NAME-constructive --gvc GVC_NAME`.
 - Do not edit the database credentials secret after install.
