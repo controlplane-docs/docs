@@ -22,7 +22,7 @@ Control Plane is a hybrid platform for deploying and managing containerized work
 - Console: https://console.cpln.io
 - API: https://api.cpln.io
 - AI Plugin: `controlplane-com/ai-plugin` (recommended for Claude Code, Codex, Antigravity CLI — bundles MCP Server with skills, agents, slash commands, and guardrails)
-- MCP Server: `https://mcp.cpln.io/mcp` (95 tools for any MCP-compatible AI client; OAuth + per-org consent)
+- MCP Server: `https://mcp.cpln.io/mcp` (101 tools for any MCP-compatible AI client; OAuth + per-org consent)
 - Docs: https://docs.controlplane.com (page index for AI agents: https://docs.controlplane.com/llms.txt)
 - Full CLI conventions and hallucination traps: https://docs.controlplane.com/public/cli-conventions.md
 
@@ -70,7 +70,7 @@ Org (Organization) — top-level isolation boundary, globally unique name
 | **External Logging**          | Ship logs to S3, CloudWatch, Coralogix, Datadog, Logz.io, Stackdriver                                                                           | Compliance, long-term retention, or external log analysis                                                       |
 | **Domains**                   | Custom domain routing with auto-TLS, geo-routing, path-based routing                                                                            | Expose workloads on your own domain with CNAME or NS delegation                                                 |
 | **AI Plugin**                 | Plugin for Claude Code, Codex, and Antigravity CLI — bundles the MCP Server plus skills, agents, slash commands, and guardrails                 | Recommended path for AI-assisted infrastructure management when your tool supports plugins                      |
-| **MCP Server**                | 95 tools for AI agents to manage infrastructure programmatically, including job tools that do a whole task in one call; OAuth + per-org consent | Any MCP-compatible AI client (Cursor, Claude Web, Claude Desktop, ChatGPT, VS Code, Antigravity, Amp, OpenCode) |
+| **MCP Server**                | 101 tools for AI agents to manage infrastructure programmatically, including job tools that do a whole task in one call; OAuth + per-org consent | Any MCP-compatible AI client (Cursor, Claude Web, Claude Desktop, ChatGPT, VS Code, Antigravity, Amp, OpenCode) |
 | **Sandboxes** | Stateful workloads in their own microVM with a home volume: a **dev sandbox** (browser IDE, terminal, SSH; access by `connect` permission) or a **worker sandbox** (token-secured devboxd API running isolated runc / gVisor sessions, pooled by identity) | A cloud dev environment, or a place for AI agents to execute code and tools in isolation |
 
 ## Guardrails — read these first
@@ -621,7 +621,7 @@ Before submitting:
 
 - [/guides/cpln-apply](https://docs.controlplane.com/guides/cpln-apply) — GitOps, multi-resource apply, the patience-windowed safety-net pattern
 - [/cli-reference/overview](https://docs.controlplane.com/cli-reference/overview) — all CLI commands and flags
-- [/ai/overview](https://docs.controlplane.com/ai/overview), [/ai/mcp](https://docs.controlplane.com/ai/mcp), [/ai/plugin](https://docs.controlplane.com/ai/plugin): AI Tools overview (choose-your-path), MCP Server (95 tools, OAuth + per-org consent), and full AI plugin (skills + agents + commands + guardrails)
+- [/ai/overview](https://docs.controlplane.com/ai/overview), [/ai/mcp](https://docs.controlplane.com/ai/mcp), [/ai/plugin](https://docs.controlplane.com/ai/plugin): AI Tools overview (choose-your-path), MCP Server (101 tools, OAuth + per-org consent), and full AI plugin (skills + agents + commands + guardrails)
 - [/template-catalog/overview](https://docs.controlplane.com/template-catalog/overview) — 30+ production-ready templates
 - [/mk8s/overview](https://docs.controlplane.com/mk8s/overview), [/byok/overview](https://docs.controlplane.com/byok/overview), [/core/kubernetes-operator](https://docs.controlplane.com/core/kubernetes-operator)
 - Terraform: [registry.terraform.io/providers/controlplane-com/cpln](https://registry.terraform.io/providers/controlplane-com/cpln/latest/docs)
