@@ -104,6 +104,7 @@ Missing any one = silent runtime failure. The #1 support issue.
 - **Cross-org pull**: `<other-org>.registry.cpln.io/NAME:TAG`.
 - Images must be `linux/amd64`. `cpln image build --push` defaults to this, and `--remote` always builds it. Wrong platform = `exec format error` at runtime.
 - The workload spec `port` must match the port the container actually listens on, or health checks fail.
+- Ephemeral storage is limited per container: 1 GiB per CPU core (1 GiB minimum), 40 GiB for a `t4` GPU container, 55 GiB for `a10g`. `scratch://` volumes count toward it, and a container over its limit replaces the replica.
 
 ### 4. Firewall defaults — everything is denied
 
