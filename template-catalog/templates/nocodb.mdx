@@ -19,9 +19,9 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 |---|---|---|---|
 | Workload | `RELEASE_NAME-nocodb` | NocoDB server: UI, REST and GraphQL APIs, and live updates on port `8080` (stateful, `nocodb.replicas` replicas) | — |
 | Workload | `RELEASE_NAME-nocodb-redis` | Bundled single-node Redis with AOF persistence — job and event pub/sub, metadata cache, rate limiter (stateful, 1 replica) | — |
-| Workload | `RELEASE_NAME-postgres` | Bundled PostgreSQL 18 from the [postgres](/template-catalog/templates/postgres) template — every base, table, view, user, and automation (stateful, 1 replica) | `postgres.enabled: true` (default) |
+| Workload | `RELEASE_NAME-postgres` | Bundled PostgreSQL 19 from the [postgres](/template-catalog/templates/postgres) template — every base, table, view, user, and automation (stateful, 1 replica) | `postgres.enabled: true` (default) |
 | Workload | `RELEASE_NAME-postgres-backup` | Cron job that dumps the single-instance database to object storage on a schedule | `postgres.backup.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL 17 cluster from the [postgres-highly-available](/template-catalog/templates/postgres-highly-available) template (stateful, `postgresHA.replicas` replicas) | `postgresHA.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL cluster (18 for new clusters; a cluster from 1.x keeps 17) from the [postgres-highly-available](/template-catalog/templates/postgres-highly-available) template (stateful, `postgresHA.replicas` replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-etcd` | Consensus store for Patroni leader election (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint NocoDB connects through in HA mode (standard) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job that backs up the HA database to object storage | `postgresHA.backup.enabled: true` |
@@ -102,7 +102,7 @@ Once your three secrets exist, install from the marketplace registry, pointing t
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb \
-  --version 1.4.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set secrets.name=KEYS_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
   --set redis.credentialsSecretName=REDIS_SECRET_NAME
@@ -271,7 +271,7 @@ Enable exactly one of `postgres` (single instance, the default) and `postgresHA`
 | | `postgres` (default) | `postgresHA` |
 |---|---|---|
 | What runs | One PostgreSQL workload | 3 Patroni PostgreSQL replicas, 3 etcd replicas, an HAProxy leader endpoint |
-| PostgreSQL major | 18 | 17 |
+| PostgreSQL major | 19 | 18 for new clusters; a cluster from 1.x keeps 17 |
 | Database failover | None — a node failure reschedules the workload and reattaches the same volume | Automatic (Patroni leader election) |
 | Best for | Small teams and lightweight installs | Production, near-zero-downtime upgrades |
 
@@ -282,7 +282,7 @@ In both modes the database credentials come from the prerequisite secret named b
 ```yaml
 postgres:
   enabled: true
-  image: postgres:18 # NocoDB supports PostgreSQL 12+ (the HA path below runs 17)
+  image: postgres:19 # new installs; keep postgres:18 when upgrading a 1.x release (Upgrading from 1.x)
   config:
     credentialsSecretName: my-nocodb-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -294,17 +294,17 @@ postgres:
     capacity: 10 # GiB (minimum 10)
   backup:
     enabled: false # scheduled dump to object storage — see Backing Up
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0 # tag must match the postgres major above
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *" # daily at 2am UTC
     provider: aws # aws | gcp | minio
 
 # set postgresHA.enabled: true (and postgres.enabled: false) for near-zero-downtime upgrades and automatic failover
 postgresHA:
   enabled: false
-  image: controlplanecorporation/patroni-postgres:0.8 # pgvector 0.8.7 (CVE-2026-103484); 0.1-0.7 are refused
+  image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters (bundles 14-18); tags 0.1-0.7 are refused (CVE-2026-103484)
   config:
     credentialsSecretName: my-nocodb-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
-  replicas: 3
+  replicas: 3 # new clusters PostgreSQL 18; a 1.x cluster stays on 17
   resources: # per Patroni replica; the default install runs 3 of these
     minCpu: 500m
     maxCpu: 1000m
@@ -459,7 +459,34 @@ Scheduled backups of the bundled PostgreSQL are off by default. Enable them on w
         If you do not have one, [create a cloud account](/guides/create-cloud-account) for the AWS account holding the bucket. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an IAM policy with the same bucket-scoped JSON shown under [Attachment Storage on S3](#attachment-storage-on-s3), pointed at the backup bucket, and set `backup.aws.policyName` to its name.
+        Create an IAM policy scoped to the backup bucket and set `backup.aws.policyName` to its name. The backup identity carries only this policy, so it needs the multipart and version actions as well (replace `YOUR_BUCKET_NAME` with the `backup.aws.bucket` value):
+
+        ```json
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "s3:GetObject",
+                        "s3:PutObject",
+                        "s3:DeleteObject",
+                        "s3:ListBucket",
+                        "s3:GetObjectVersion",
+                        "s3:DeleteObjectVersion",
+                        "s3:GetBucketLocation",
+                        "s3:AbortMultipartUpload",
+                        "s3:ListBucketMultipartUploads",
+                        "s3:ListMultipartUploadParts"
+                    ],
+                    "Resource": [
+                        "arn:aws:s3:::YOUR_BUCKET_NAME",
+                        "arn:aws:s3:::YOUR_BUCKET_NAME/*"
+                    ]
+                }
+            ]
+        }
+        ```
       </Step>
     </Steps>
   </Tab>
@@ -619,7 +646,80 @@ The upgrade restarts the bundled PostgreSQL and Redis too (they now read the new
 
 ### Upgrading from 1.4.0 or earlier
 
-1.4.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. NocoDB itself restarts as on any upgrade, and its bundled Redis restarts with it; with a single NocoDB replica (the default) that is the longer interruption, because the old replica stops before the new one serves. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.8` tag: tags `0.1` to `0.7` are refused at render. NocoDB does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. Single-instance mode (`postgres`) is unchanged.
+1.4.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. NocoDB itself restarts as on any upgrade, and its bundled Redis restarts with it; with a single NocoDB replica (the default) that is the longer interruption, because the old replica stops before the new one serves. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.9` tag: tags `0.1` to `0.7` are refused at render. NocoDB does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. 1.4.1 left single-instance mode (`postgres`) unchanged; for 2.0.0 see [Upgrading from 1.x](#upgrading-from-1-x).
+
+### Upgrading from 1.x
+
+**Highly available database (`postgresHA.enabled: true`)** moves to the `postgres-highly-available` 3.0.0 template. New clusters run PostgreSQL 18; an existing cluster keeps PostgreSQL 17 in place, because the new image (`controlplanecorporation/patroni-postgres:0.9`) bundles PostgreSQL 14 to 18 and each member runs the version of its data directory. The upgrade needs no pin. What changes:
+
+- The database members restart one after another onto the new image (and the latest 17 minor release), so writes pause briefly while the leader changes. NocoDB reconnects by itself.
+- If your values set `postgresHA.image`, use the `0.9` tag (`0.8` also keeps a 17 cluster running); tags `0.1` to `0.7` are refused at render.
+- The default logical backup image moves to `postgres-backup:18.2.0`, which backs up 17 and 18 clusters, and the backup job gets 512Mi of memory.
+- The backup identity no longer carries `aws::ReadOnlyAccess`. With AWS backups, **update your IAM policy to the action list in [Backing Up](#backing-up) before upgrading.**
+
+To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new NocoDB release (same prerequisite secrets) in place of the second database release, the old release's `-nocodb` workload stopped during the copy, and the attachments copied as in step 2 below.
+
+**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, NocoDB cannot reach its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side** (NocoDB gets a new endpoint; writes pause during the copy):
+
+1. Install this version as a NEW release in the same GVC with the **same** `secrets.name` (its `NC_CONNECTION_ENCRYPT_KEY` decrypts the stored external data-source credentials, and the same `NC_AUTH_JWT_SECRET` keeps users signed in), the same `postgres.config.credentialsSecretName` and the same `storage` settings. NocoDB initializes an empty database in it; do not create anything there.
+2. With local attachment storage (`storage.type: local`), copy the attachments through your machine while the old NocoDB is still running (do this in a quiet window: a file uploaded after this step is not copied). With S3 storage, skip this step; both releases read the same bucket.
+
+   The files travel in 8 MB pieces, each checked against its checksum, because `cpln workload exec` can cut off long output without reporting an error. The old container needs free space in `/tmp` for one compressed copy of the files.
+
+   ```bash
+   OLD=OLD_RELEASE-nocodb NEW=NEW_RELEASE-nocodb GVC=GVC_NAME C=nocodb
+   # pack the files in the old container, split them, and list each piece's checksum
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c \
+     'cd /usr/app/data && tar czf /tmp/copy.tgz --exclude="./.*" . && cd /tmp && split -b 8m copy.tgz copypart. && rm copy.tgz && md5sum copypart.*; sleep 3' > copyparts.md5
+   # fetch each piece until its checksum matches (the trailing sleep lets all output arrive)
+   mkdir -p ./copyparts
+   while read -r sum name; do
+     until [ -f "./copyparts/$name" ] && [ "$(openssl md5 < "./copyparts/$name" | awk '{print $NF}')" = "$sum" ]; do
+       cpln workload exec $OLD --gvc $GVC --container $C -- sh -c "base64 /tmp/$name; sleep 5" </dev/null | base64 -d > "./copyparts/$name"
+     done
+   done < copyparts.md5
+   # upload the pieces, then unpack them only if every piece arrived intact
+   for f in ./copyparts/copypart.* ./copyparts.md5; do cpln cp "$f" "$NEW:/tmp/$(basename "$f")" --gvc $GVC --container $C; done
+   cpln workload exec $NEW --gvc $GVC --container $C -- sh -c \
+     'cd /tmp && md5sum -c copyparts.md5 && cat copypart.* | tar xzf - -C /usr/app/data && rm -f /tmp/copypart.* /tmp/copyparts.md5; sleep 3'
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c 'rm -f /tmp/copypart.* /tmp/copyparts.md5'
+   ```
+
+   If `md5sum -c` reports a piece as `FAILED`, nothing was unpacked: delete that piece from `./copyparts`, then run the fetch loop and the last three commands again.
+
+3. Stop both NocoDB workloads, so nothing writes to either database (the databases keep running): `cpln workload stop OLD_RELEASE-nocodb --gvc GVC_NAME` and `cpln workload stop NEW_RELEASE-nocodb --gvc GVC_NAME`.
+4. Replace the new release's empty database with a copy of the old one, from inside the new PostgreSQL container. The PostgreSQL 19 `pg_dump` reads the old server; every base is a schema in this one database, so the copy carries them all:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'export PGPASSWORD="$POSTGRES_PASSWORD"
+      psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -q \
+        -c "DROP DATABASE \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\"" &&
+      pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" |
+        psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+   ```
+
+5. Clear the new release's Redis, which still caches the empty install's metadata, then start NocoDB:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-nocodb-redis --gvc GVC_NAME --container redis -- \
+     sh -c 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning FLUSHALL'
+   cpln workload start NEW_RELEASE-nocodb --gvc GVC_NAME
+   ```
+
+6. Sign in with your existing account and check your bases, records and attachments. Point `nocodb.siteUrl` or your custom domain at the new release (invite and reset links use it), then uninstall the old release (this deletes its volumes).
 
 ### Rotating the Database Password
 
@@ -792,6 +892,7 @@ Live updates reach the browser over HTTP long-poll (`POST /jobs/listen`) backed 
 
 ## Important Notes
 
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); an existing HA cluster keeps PostgreSQL 17 with no action. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Create the key, database credentials and Redis secrets before installing** — `secrets.name` must name an existing dictionary secret holding `NC_AUTH_JWT_SECRET` and `NC_CONNECTION_ENCRYPT_KEY`. A missing secret wedges the deployment silently; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml` names it.
 - **Both keys are write-once** — rotating `NC_AUTH_JWT_SECRET` logs out every user, and changing `NC_CONNECTION_ENCRYPT_KEY` makes the stored credentials of external data sources undecryptable. Back both values up outside Control Plane.
 - **Sign up immediately after install** — signup is open by default, so the first visitor to sign up becomes the super admin. Then turn on invite-only in **Team & Settings**.

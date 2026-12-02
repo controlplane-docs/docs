@@ -20,9 +20,9 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
 | Workload | `RELEASE_NAME-umami` | Umami dashboard, API and tracking endpoint (standard, 1 replica by default, HTTP port `3000`, private by default) | — |
-| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL store (stateful, 1 replica, port `5432`) | Default; `postgres.enabled: true` |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 19 store, with a boot guard that refuses a data directory of another major (stateful, 1 replica, port `5432`) | Default; `postgres.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-backup` | Scheduled logical backup of the single-instance store (cron) | `postgres.backup.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL store (stateful, 3 replicas) | `postgresHA.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL store, PostgreSQL 18 for new clusters; a cluster from 1.x keeps 17 (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint Umami connects through (standard, port `5432`) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-etcd` | Consensus store for the highly available database (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-backup` | Scheduled logical backup of the highly available store (cron) | `postgresHA.backup.enabled: true` with `mode: logical` |
@@ -90,7 +90,7 @@ Once both secrets exist, install the template into your GVC, naming them:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/umami \
-  --version 1.5.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set app.appSecretName=APP_SECRET_NAME \
   --set postgres.config.credentialsSecretName=my-umami-db-credentials
 ```
@@ -161,7 +161,7 @@ Enable exactly one of the two stores — the chart refuses to render with both o
 ```yaml
 postgres: # default: single-instance PostgreSQL — set postgresHA.enabled: true (and this false) for failover
   enabled: true
-  image: postgres:18
+  image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18 (see Upgrading from 1.x)
   config:
     # REQUIRED PREREQUISITE SECRET (single-instance mode) — CREATE IT BEFORE YOU
     # INSTALL. If it does not exist the deployment WEDGES silently and looks like a
@@ -184,8 +184,8 @@ postgresHA: # durable HA: 3-replica Patroni store with an HAProxy leader endpoin
     # secret as postgres.config.credentialsSecretName above (keys: username,
     # password, database). Create it BEFORE you install.
     credentialsSecretName: my-umami-db-credentials
-  replicas: 3
-  image: controlplanecorporation/patroni-postgres:0.8 # pgvector 0.8.7 (CVE-2026-103484); tags 0.1-0.7 are refused
+  replicas: 3         # new clusters PostgreSQL 18; a 1.x cluster stays on 17
+  image: controlplanecorporation/patroni-postgres:0.9 # tags 0.1-0.7 are refused (CVE-2026-103484)
   volumeset:
     capacity: 10 # initial capacity in GiB per replica (minimum is 10)
 ```
@@ -273,7 +273,7 @@ Umami's bootstrap admin is a hardcoded `admin` / `umami`, seeded by its first da
 
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/umami \
-      --version 1.5.0 --gvc GVC_NAME \
+      --version 2.0.0 --gvc GVC_NAME \
       --set app.appSecretName=APP_SECRET_NAME \
       --set postgres.config.credentialsSecretName=my-umami-db-credentials \
       --set publicAccess.enabled=true
@@ -302,7 +302,7 @@ Single-instance mode:
 postgres:
   backup:
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0 # 18.1.0 = PG18, 17.1.0 = PG17
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
     schedule: "0 2 * * *"  # daily at 2am UTC
     resources:
       cpu: 100m
@@ -334,9 +334,9 @@ postgresHA:
     mode: logical          # logical or wal-g
     resources:
       cpu: 100m
-      memory: 128Mi
+      memory: 512Mi        # 128Mi OOM-kills wal-g mid-backup
     logical:
-      image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0
+      image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0 # backs up PostgreSQL 17 and 18 clusters
       schedule: "0 2 * * *" # daily at 2am UTC
     walg:
       intervalSeconds: 21600 # every 6 hours
@@ -368,15 +368,18 @@ postgresHA:
         If you do not have one, [create a cloud account](/guides/create-cloud-account) for your AWS account. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an AWS IAM policy scoped to your bucket, then set `backup.aws.policyName` to its name:
+        Create an AWS IAM policy scoped to your bucket, then set `backup.aws.policyName` to its name. The backup identity carries no other AWS policy, so the backup job has exactly these permissions:
 
         ```json
         {
           "Version": "2012-10-17",
-          "Statement": [
-            { "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::BUCKET_NAME" },
-            { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::BUCKET_NAME/*" }
-          ]
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject", "s3:PutObject",
+                       "s3:DeleteObject", "s3:GetObjectVersion", "s3:DeleteObjectVersion",
+                       "s3:AbortMultipartUpload", "s3:ListBucketMultipartUploads", "s3:ListMultipartUploadParts"],
+            "Resource": ["arn:aws:s3:::BUCKET_NAME", "arn:aws:s3:::BUCKET_NAME/*"]
+          }]
         }
         ```
       </Step>
@@ -527,11 +530,52 @@ Umami migrates its database on first start (two-factor, session linking, annotat
 
 Two-factor authentication (new in Umami 3.3) needs the optional key secret described under [Prerequisites](#prerequisites). If you add it in the same upgrade, the new version can wait several minutes with `is not allowed to reveal the secret` in `get-deployments` while the new grant propagates; the previous version keeps serving.
 
-In HA mode (`postgresHA`) the database moves to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7. The database members restart and nothing limits that rollout, so expect a brief interruption of writes while the leader changes; Umami itself restarts as on any upgrade, and with a single Umami replica (the default) that is the longer interruption, because the old replica stops before the new one serves. Upgrade in a quiet window. Umami does not use the `vector` extension; if you created it yourself in a database, run this there after the upgrade. If your values set `postgresHA.image`, set it to the `0.8` tag: tags `0.1` to `0.7` are refused at render.
+In HA mode (`postgresHA`) the database moves to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (2.0.0 runs `0.9`; see [Upgrading From 1.x](#upgrading-from-1-x)). The database members restart and nothing limits that rollout, so expect a brief interruption of writes while the leader changes; Umami itself restarts as on any upgrade, and with a single Umami replica (the default) that is the longer interruption, because the old replica stops before the new one serves. Upgrade in a quiet window. Umami does not use the `vector` extension; if you created it yourself in a database, run this there after the upgrade. If your values set `postgresHA.image`, set it to the `0.9` tag: tags `0.1` to `0.7` are refused at render.
 
 ```sql
 ALTER EXTENSION vector UPDATE;
 ```
+
+### Upgrading From 1.x
+
+**Highly available database (`postgresHA.enabled: true`)** moves to the `postgres-highly-available` 3.0.0 template. New clusters run PostgreSQL 18; an existing cluster keeps PostgreSQL 17 in place, because the new image (`controlplanecorporation/patroni-postgres:0.9`) bundles PostgreSQL 14 to 18 and each member runs the version of its data directory. The upgrade needs no pin. What changes:
+
+- The database members restart one after another onto the new image (and the latest 17 minor release), so writes pause briefly while the leader changes.
+- If your values set `postgresHA.image`, use the `0.9` tag (`0.8` also keeps a 17 cluster running); tags `0.1` to `0.7` are refused at render.
+- The default logical backup image moves to `postgres-backup:18.2.0`, which backs up 17 and 18 clusters, and the backup job gets 512Mi of memory.
+- The backup identity no longer carries `aws::ReadOnlyAccess`. With AWS backups, **update your IAM policy to the action list in [Backing Up](#backing-up) before upgrading.**
+
+To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new Umami release (same prerequisite secrets) in place of the second database release, and the old Umami stopped during the copy.
+
+**Single-instance database (`postgres.enabled: true`, the default)** now installs PostgreSQL 19, while a 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran). A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Umami cannot reach its database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/umami --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side** (Umami gets a new endpoint; events sent during the copy are lost). Umami keeps all of its state in this one database, so the dump carries every user, website, share link and event:
+
+1. Install this version as a NEW release in the same GVC with the **same** `app.appSecretName`, `postgres.config.credentialsSecretName` and, if set, `app.twoFactorKeySecretName` (it decrypts enrolled users' two-factor secrets). Umami migrates an empty database in it; do not sign in there yet.
+2. Stop the old Umami, so nothing writes to its database (the database keeps running):
+
+   ```bash
+   cpln workload stop OLD_RELEASE-umami --gvc GVC_NAME
+   ```
+
+3. Replace the new release's database with the old one, from inside the new database container. The PostgreSQL 19 `pg_dump` reads the old server, and `--clean --if-exists` first drops what the new Umami created:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q'
+   ```
+
+4. Run `cpln workload force-redeployment NEW_RELEASE-umami --gvc GVC_NAME`, sign in with your existing account to check your websites and their data, turn on `publicAccess.enabled` on the new release, and update the tracking `<script>` tag on your sites to the new endpoint (the website IDs are unchanged), then uninstall the old release.
 
 ### Rotating the Database Password
 
@@ -624,6 +668,7 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 
 ## Important Notes
 
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. See [Upgrading From 1.x](#upgrading-from-1-x).
 - **Create the app secret and the database credentials secret before installing.** A missing one does not fail the install — the workload waits on it with no logs; see [Prerequisites](#prerequisites) for the diagnostic.
 - **Editing the database credentials secret alone changes nothing** — rotate with `ALTER ROLE` plus a forced redeployment of Umami (not the database); see [Rotating the Database Password](#rotating-the-database-password). In HA mode a leader switchover comes first.
 - **Change the hardcoded `admin` / `umami` password before turning public access on** — follow [First Run](#first-run) in order.
