@@ -1,28 +1,47 @@
 ---
 title: Artemis
 icon: /template-catalog/templates/icons/artemis.png
-description: Deploy Apache Artemis on Control Plane using the Template Catalog. A JMS, AMQP 1.0, MQTT, STOMP and OpenWire message broker as one broker, replicated pairs with ZooKeeper in one location, or a mirror across two locations. Needs an existing GVC and a credentials secret.
+description: Deploy Apache Artemis on Control Plane using the Template Catalog. A JMS, AMQP 1.0, MQTT, STOMP and OpenWire message broker as one broker, replicated pairs with ZooKeeper, a two-location mirror, or both. Needs an existing GVC and a credentials secret.
 keywords: ['activemq', 'activemq artemis', 'activemq alternative', 'jms', 'jakarta messaging', 'amqp 1.0', 'mqtt', 'stomp', 'openwire', 'message broker', 'message queue', 'broker replication', 'broker mirroring', 'high availability', 'disaster recovery', 'multi-region', 'rabbitmq alternative']
 ---
 
 ## Overview
 
-Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0) message broker for JMS, AMQP 1.0, MQTT, STOMP and OpenWire clients. This template runs it in one of three shapes: a single broker in one location; replication pairs in one location, where each write is copied to a backup broker before the client is told it is stored and a bundled ZooKeeper ensemble decides which broker of a pair serves; or one broker in each of two locations kept in sync by a two-way asynchronous mirror, either active-passive (one location serves clients and the other takes over when it is down) or active-active (both serve clients). Replication and the mirror cannot be combined.
+Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0) message broker for JMS, AMQP 1.0, MQTT, STOMP and OpenWire clients. This template runs it as a single broker; as replication pairs, where each write is copied to a backup broker before the client is told it is stored and a bundled ZooKeeper ensemble decides which broker of a pair serves; as one broker in each of two locations kept in sync by a two-way mirror, either active-passive (one location serves clients and the other takes over when it is down) or active-active (both serve clients); or as one replication pair in each of two locations with the mirror between them. The mirror is asynchronous unless you set `mirror.sync`.
 
 <Note>
 **This template does not create a GVC.** It deploys into a GVC you already have, in the locations you list in `locations`. With two locations, both must already be locations of that GVC. A listed location the GVC does not have simply starts nothing.
 </Note>
 
+### Choosing a Shape
+
+Pick the row that matches the failure you need to survive, then set its key values. `locations` must be locations your GVC already has.
+
+| Shape | Key values | Brokers | Protects against | Does not protect against |
+|---|---|---|---|---|
+| One broker | one entry in `locations`, `replication.enabled: false` | 1 | Pod restarts keep the data on the volume | A restart is an outage; a lost location or volume loses the messages |
+| One location, one pair | one entry in `locations`, `replication.enabled: true`, `replication.pairs: 1`, one `zookeeper.locations` entry | 2 | A broker failing or restarting with no message loss and no outage; rolling upgrades | A lost location |
+| One location, several pairs | as above with `replication.pairs: 2` to `4` | 2 per pair | The same as one pair, with the load spread over more brokers | A lost location. More than one pair is available in one location only |
+| Two locations, single brokers | two entries in `locations`, `mirror.credentialsSecretName`, `mirror.mode`, `replication.enabled: false` | 1 per location | A lost location (active-passive takes over, active-active keeps serving) | A broker restart inside a location is an outage there until it is back |
+| Two locations, one pair each | two entries in `locations` and in `zookeeper.locations`, `replication.enabled: true`, `replication.pairs: 1`, `mirror.credentialsSecretName` | 2 per location | A broker failing in either location and a lost location | Nothing further; it is the most expensive shape |
+
+Notes that apply to every row with two locations:
+
+- **`replication.pairs` above 1 is for one location only.** With two locations the chart refuses more than one pair per location.
+- **`mirror.mode`** is `active-passive` (default) or `active-active`; see Choosing a Mirror Mode.
+- **`mirror.sync`** defaults to `false`: a send returns once its own location has it, so a lost location can lose messages it had not yet copied. Set `true` for no loss of a confirmed send, at the cost of one round trip between the locations on every send and of sends blocking in both locations while the other is unreachable. See Synchronous Mirror.
+- **More than two locations** are not offered.
+
 ### What Gets Created
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-artemis` | Artemis broker on the official `apache/artemis` image (stateful, one broker per listed location, or 2 x `replication.pairs` brokers with replication) | — |
+| Workload | `RELEASE_NAME-artemis` | Artemis broker on the official `apache/artemis` image (stateful, one broker per listed location, or 2 x `replication.pairs` brokers per location with replication). With replication and two locations each broker also runs a `mirror-proxy` sidecar that sends the mirror to the other location's serving broker | — |
 | Volume Set | `RELEASE_NAME-artemis-vs` | One volume per broker holding the message journal, with daily snapshots | — |
 | Identity | `RELEASE_NAME-artemis-identity` | Identity bound to the workload | — |
 | Policy | `RELEASE_NAME-artemis-policy` | Grants the identity `reveal` on exactly the secrets the brokers read | — |
 | Policy | `RELEASE_NAME-artemis-gvc-policy` | Grants `view` on the install GVC so each broker can check its peer's location or read the GVC for external access | Two locations or `externalAccess.enabled: true` |
-| Workload | `RELEASE_NAME-zookeeper` | ZooKeeper ensemble (3 or 5 servers) that holds one lock per broker pair | `replication.enabled: true` |
+| Workload | `RELEASE_NAME-zookeeper` | ZooKeeper ensemble (3 or 5 servers per location) that holds one lock per broker pair | `replication.enabled: true` |
 | Volume Set | `RELEASE_NAME-zookeeper-vs` | ZooKeeper data volumes | `replication.enabled: true` |
 | Identity | `RELEASE_NAME-zookeeper-identity` | Identity bound to the ZooKeeper workload | `replication.enabled: true` |
 | Policy | `RELEASE_NAME-zookeeper-policy` | Grants the ZooKeeper identity `reveal` on its secret | `replication.enabled: true` |
@@ -66,7 +85,7 @@ Apache Artemis, the successor to ActiveMQ Classic, is an open-source (Apache 2.0
     Set `zookeeper.credentialsSecretName` to this name.
   </Step>
   <Step title="Know your GVC's locations">
-    Set `locations` (and, with replication, `zookeeper.locations`) to the location your GVC already has. The chart default `aws-us-east-1` is a placeholder; if your GVC lacks it, nothing runs and the deployment message reads `maxScale is set to 0`.
+    Set `locations` (and, with replication, `zookeeper.locations` listing the same locations) to the locations your GVC already has. The chart default `aws-us-east-1` is a placeholder; a listed location your GVC lacks starts nothing, and the deployment message reads `maxScale is set to 0`.
   </Step>
 </Steps>
 
@@ -86,11 +105,11 @@ cpln workload force-redeployment RELEASE_NAME-artemis --gvc GVC_NAME
 
 ## Installation
 
-Install with the credentials secret and your GVC's location. For two locations, add `--set 'locations[1].name=SECOND_LOCATION'` and `--set mirror.credentialsSecretName=MIRROR_SECRET_NAME`. For replication, add `--set replication.enabled=true`, `--set zookeeper.credentialsSecretName=ZOOKEEPER_SECRET_NAME` and `--set 'zookeeper.locations[0].name=LOCATION'`.
+Install with the credentials secret and your GVC's location. For two locations, add `--set 'locations[1].name=SECOND_LOCATION'` and `--set mirror.credentialsSecretName=MIRROR_SECRET_NAME`. For replication, add `--set replication.enabled=true`, `--set zookeeper.credentialsSecretName=ZOOKEEPER_SECRET_NAME` and `--set 'zookeeper.locations[0].name=LOCATION'` (add `zookeeper.locations[1].name` for a second location).
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/artemis \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 2.1.0 --gvc GVC_NAME \
   --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set 'locations[0].name=LOCATION'
 ```
@@ -150,7 +169,7 @@ locations:
 #  - name: aws-us-east-2   # add a second location for a broker that survives a region loss
 ```
 
-One entry runs one broker, or the replication pairs. Two entries run one broker each, mirrored (not with replication). The GVC's other locations run nothing; a listed location the GVC does not have runs nothing.
+One entry runs one broker, or the replication pairs. Two entries run one broker each, or one pair each with replication, mirrored. Every listed location must already be a location of your GVC; the GVC's other locations run nothing, and a listed location the GVC does not have starts nothing.
 
 ### Queues
 
@@ -162,27 +181,27 @@ Queues are created on every broker at each start, so messages sent before a cons
 
 ### Replication
 
-One location only, and not with two locations or `publicAccess.enabled`. Choose it at install: it cannot be turned on or off for an existing release.
+Not with `publicAccess.enabled`. Choose it at install: it cannot be turned on or off for an existing release. With two locations it runs exactly one pair in each; more than one pair (`replication.pairs` above 1) is for one location only.
 
 ```yaml
 # set replication.enabled: true for zero-loss in-location failover and rolling upgrades without an outage
 replication:
   enabled: false  # true: brokers run in pairs that copy every write; a bundled ZooKeeper decides which serves. Choose at install
-  pairs: 1        # 1 to 4 pairs of 2 brokers; more pairs share the load. Scale up only
+  pairs: 1        # 1 to 4 pairs of 2 brokers in one location; exactly 1 with two locations. Scale up only (see README)
 
 zookeeper:
   credentialsSecretName: my-artemis-zookeeper-credentials
-  locations:              # REQUIRED with replication: the same location as `locations`
+  locations:              # REQUIRED with replication: the same location(s) as `locations`
     - name: aws-us-east-1
-  replicas: 3             # 3 (survives 1 server down) or 5 (survives 2)
+  replicas: 3             # per location: 3 (survives 1 server down) or 5 (survives 2)
   multiZone: false        # NEVER turn it off once on
 ```
 
-Replication runs `2 x pairs` brokers: replica `2p` and `2p+1` form pair `p`. In each pair one broker serves and the other is its backup. The pairs form one cluster that moves messages to the pair where their consumer is connected.
+Replication runs `2 x pairs` brokers in each location: replica `2p` and `2p+1` form pair `p`. In each pair one broker serves and the other is its backup. The pairs of a location form one cluster that moves messages to the pair where their consumer is connected. With two locations each location runs its own ZooKeeper ensemble, so `zookeeper.locations` lists both.
 
 ### Mirror
 
-Applies to two locations only.
+Applies to two locations only, with or without replication.
 
 ```yaml
 mirror:
@@ -191,10 +210,13 @@ mirror:
                               # active-active: both locations serve clients (consume each queue in one location only)
   primary: ""                 # active-passive: the location that serves clients; "" = the first entry in `locations`
   takeoverSeconds: 60         # active-passive: how long the primary broker must be unreachable before the other location opens
-  catchUpTimeoutSeconds: 180  # a restarted broker opens client ports once caught up from its peer, or after this long
+  catchUpTimeoutSeconds: 180  # a broker that starts cold opens client ports once caught up from the other location, or after this long
+  sync: false                 # true: every send waits for the other location (no loss if a region is lost) — but while
+                              # it is unreachable, sends BLOCK in both locations until it returns or you set false and upgrade
+  proxyImage: haproxy:3.2.28  # with replication: the sidecar that sends the mirror to the other location's serving broker
 ```
 
-`mirror.credentialsSecretName` is required with two locations.
+`mirror.credentialsSecretName` is required with two locations. `mirror.proxyImage` is used only with replication and two locations. See Synchronous Mirror before turning `mirror.sync` on.
 
 ### Zones
 
@@ -240,7 +262,7 @@ publicAccess:
 
 ### External Access
 
-Makes the brokers reachable from outside Control Plane over TLS. It needs the GVC's dedicated load balancer and a domain you control. Setup steps are in the [template README](https://github.com/controlplane-com/templates/blob/main/artemis/versions/2.0.0/README.md#external-access).
+Makes the brokers reachable from outside Control Plane over TLS. It needs the GVC's dedicated load balancer and a domain you control.
 
 ```yaml
 externalAccess:
@@ -250,7 +272,14 @@ externalAccess:
     - 0.0.0.0/0
 ```
 
-External access opens the workload's firewall to `inboundAllowCIDR`, so the web console at the canonical endpoint is reachable from those ranges too (login required).
+Set up external access in this order:
+
+1. Enable the GVC's dedicated load balancer and verify your domain's apex in Control Plane.
+2. Install with `externalAccess.enabled: true` and `externalAccess.publicAddress`. The chart creates a domain resource with one hostname per broker; clients connect with TLS to those hostnames only.
+3. At your DNS provider, create the two records the domain's status lists (read it with `cpln domain get PUBLIC_ADDRESS -o yaml`): `PUBLIC_ADDRESS` CNAME `GVC_ALIAS.cpln.app` and `_acme-challenge.PUBLIC_ADDRESS` CNAME `_acme-challenge.cpln.app`.
+4. Create one CNAME per broker, `RELEASE_NAME-artemis-N-LOCATION.PUBLIC_ADDRESS`, pointing at **that broker's own location's** endpoint, `RELEASE_NAME-artemis-GVC_ALIAS.LOCATION.controlplane.us`. The first label of that name is the first label of the workload's `status.canonicalEndpoint` (read it with `cpln workload get RELEASE_NAME-artemis --gvc GVC_NAME -o yaml`). Do not point brokers at `GVC_ALIAS.cpln.app`: that name routes to one location's load balancer, and the brokers of the other location then reset at TLS.
+
+External access opens the workload's firewall to `inboundAllowCIDR`, so the web console at the canonical endpoint is reachable from those ranges too (login required). For a few minutes after enabling the load balancer or changing `inboundAllowCIDR`, the console can answer 421 or 403. Uninstall deletes the domain resource; your DNS records stay.
 
 ## Connecting
 
@@ -262,6 +291,8 @@ Log in with an application user's secret, or the admin's (`cpln secret reveal CR
 | Replication, AMQP (qpid-jms) | `failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616,amqp://replica-1.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1` | List every broker of every pair (`replica-2`, `replica-3` and so on) |
 | Replication, Core | `tcp://replica-N.RELEASE_NAME-artemis.LOCATION.GVC_NAME.cpln.local:61616` | The serving broker only; Core clients do not fail over across a pair, so use the AMQP URL for failover |
 | Two locations | `failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION_A.GVC_NAME.cpln.local:61616,amqp://replica-0.RELEASE_NAME-artemis.LOCATION_B.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1` | Primary first |
+| Two locations with replication | `failover:(amqp://replica-0.RELEASE_NAME-artemis.LOCATION_A.GVC_NAME.cpln.local:61616,amqp://replica-1.RELEASE_NAME-artemis.LOCATION_A.GVC_NAME.cpln.local:61616,amqp://replica-0.RELEASE_NAME-artemis.LOCATION_B.GVC_NAME.cpln.local:61616,amqp://replica-1.RELEASE_NAME-artemis.LOCATION_B.GVC_NAME.cpln.local:61616)?failover.maxReconnectAttempts=-1&failover.amqpOpenServerListAction=IGNORE` | Both brokers of every pair, primary location first; `IGNORE` keeps the client on the URLs you gave it |
+| External access | `amqps://RELEASE_NAME-artemis-N-LOCATION.PUBLIC_ADDRESS:61616` | One hostname per broker; `PUBLIC_ADDRESS` itself serves no TLS |
 | Web console (private) | `http://localhost:8161/console` | After the port-forward below |
 | Web console (public) | `status.canonicalEndpoint` | From `cpln workload get RELEASE_NAME-artemis --gvc GVC_NAME -o yaml`; needs `publicAccess.enabled: true` |
 
@@ -275,7 +306,7 @@ cpln port-forward RELEASE_NAME-artemis 8161:8161 --gvc GVC_NAME
 
 ### Client Failover
 
-With two locations, give every client both brokers in a failover URL, **primary first** in active-passive mode. The client connects to the first broker that accepts it and moves when that broker goes away or closes its client ports.
+With two locations, give every client the brokers of both locations in a failover URL, **primary first** in active-passive mode. With replication, list both brokers of each pair and add `failover.amqpOpenServerListAction=IGNORE`. The client connects to the first broker that accepts it and moves when that broker goes away or closes its client ports.
 
 - **AMQP 1.0 / JMS with qpid-jms** tries the brokers in the order listed:
 
@@ -293,7 +324,7 @@ With two locations, give every client both brokers in a failover URL, **primary 
 - **The plain name does not fail over.** `RELEASE_NAME-artemis.GVC_NAME.cpln.local` reaches the broker in the client's own location and does not move to the other location while that broker is down or, in active-passive mode, standing by. Clients that must keep working through a location outage use a failover URL, or you point them at the other location's broker.
 - Delivery is at least once: consumers that move on failover must tolerate a redelivered message.
 
-With replication, use the AMQP `failover:` URL from the table above.
+With replication, use the AMQP `failover:` URL from the table above; external clients list the broker hostnames from External Access the same way.
 
 ## Operations
 
@@ -306,13 +337,29 @@ With replication, use the AMQP `failover:` URL from the table above.
 | Consuming a queue | One location at a time, enforced by the brokers | One location at a time, enforced by your clients: consuming one queue in both locations at once delivers messages twice |
 | Client setup | Failover URL, primary first | Failover URL, or per-location queues (`orders.east` / `orders.west`) |
 
-In either mode each broker copies every message, acknowledgement and queue creation or deletion to the other, and consumers must be idempotent. The mirror is asynchronous: a broker that crashes can lose the messages it had not yet copied to its peer, and only if its volume is lost too. More than two locations, synchronous mirroring and a retained, replayable log are not offered (use the `kafka` template for a log).
+In either mode each broker copies every message, acknowledgement and queue creation or deletion to the other, and consumers must be idempotent. By default the mirror is asynchronous: a broker that crashes can lose the messages it had not yet copied to its peer, and only if its volume is lost too. `mirror.sync: true` removes that gap (see Synchronous Mirror). More than two locations and a retained, replayable log are not offered (use the `kafka` template for a log).
+
+### Synchronous Mirror
+
+With `mirror.sync: true`, a send (and a transaction commit) returns only once the other location holds the message, so losing a location loses no confirmed send. Each send takes one round trip between the locations longer.
+
+While the other location is unreachable, **sends block in both locations**, including after an active-passive takeover. To write again without it, set `mirror.sync` back to `false` and upgrade; held sends complete once the brokers restart.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/artemis \
+  --version 2.1.0 --gvc GVC_NAME \
+  --set mirror.sync=false
+```
+
+Pass the rest of your values (a values file with `-f`, or the same `--set` flags as at install) on the same command.
 
 ### Takeover and Failback
 
 In active-passive mode, when the primary broker has been unreachable for `mirror.takeoverSeconds`, the other broker opens its client ports and failover clients move to it. A primary that restarts within that time is not taken over, and neither is a primary that is up but still catching up. When the primary returns, it catches up from the other broker and opens, and the other broker closes again, which moves clients back. Messages the primary had not yet copied when it went down are delivered after it returns. If the link between the locations breaks while both brokers are up, the other broker also opens after the takeover delay and both serve clients until the link is back.
 
-A restarted broker refuses clients until it has caught up from its peer, or until `mirror.catchUpTimeoutSeconds` has passed.
+A broker that starts cold refuses clients until it has caught up from the other location, or until `mirror.catchUpTimeoutSeconds` has passed. With replication, a backup taking over inside its pair opens at once.
+
+If the two locations hold different admin passwords (for example during a password rotation), a standby broker logs `different admin passwords` and keeps its current role: no takeover and no failback until every broker runs the new password. Finish a rotation before relying on failover.
 
 ### Losing a Location for Good
 
@@ -329,11 +376,19 @@ During an outage there is nothing to do: the other broker takes over and failbac
 
 A returning location made the primary instead also starts empty: it keeps its client ports closed (`HOLDING` in its log) while the other broker holds messages it lacks, the other broker serves clients after `takeoverSeconds` plus `catchUpTimeoutSeconds`, and the primary opens by itself once those messages are consumed.
 
-Adding a second location to a running single-broker release does not copy existing messages; only messages sent after the upgrade are mirrored. In active-passive mode, make the installed location the primary.
+With replication, the removed location's pair and ZooKeeper servers stop. Before adding it back, also delete its broker volumes (`--volume-index 0` and `1`) and its `RELEASE_NAME-zookeeper-vs` volumes.
+
+### Adding a Second Location
+
+Adding a second location to a running release does not copy existing messages; only messages sent after the upgrade are mirrored. In active-passive mode, set `mirror.primary` to the installed location. Create the mirror secret first.
+
+- **Single broker:** add the second entry to `locations` and set `mirror.credentialsSecretName` in one upgrade.
+- **Replication (one location with one pair):** in one upgrade set `mirror.credentialsSecretName`, both `locations`, both `zookeeper.locations` and `mirror.primary` to the installed location. A release with more than one pair must first be reduced to one pair (see Removing a Pair). The installed location's ZooKeeper servers restart, so its pair stops serving once and refuses clients until it has caught up from the other location; with active-passive the new location may open meanwhile and hand back afterwards. No message is lost.
+- **Turning replication on for a mirrored release** is not supported: install a new release.
 
 ### Removing a Pair
 
-The wizard refuses fewer pairs, because the last pair's messages would be stranded on its volumes. To remove pair `p` (always the highest), stop sending to it, let its consumers drain its queues (web console of its serving broker), then `cpln helm upgrade` with `replication.pairs` one lower. Its volumes are kept; delete them before adding the pair back if they still hold messages you no longer want.
+Two locations need exactly one pair, so remove pairs before adding a second location. The wizard refuses fewer pairs, because the last pair's messages would be stranded on its volumes. To remove pair `p` (always the highest), stop sending to it, let its consumers drain its queues (web console of its serving broker), then `cpln helm upgrade` with `replication.pairs` one lower. Its volumes are kept; delete them before adding the pair back if they still hold messages you no longer want.
 
 ### Rotating the Admin Password with Replication
 
@@ -349,7 +404,15 @@ The brokers of a release log in to each other with the admin credentials, so dur
    It starts again with the new password and the brokers re-sync.
 3. Check that the new password logs in and the old one is refused.
 
-Stored messages are kept. Rotate the password and keep the username; a new username adds a second admin.
+With two locations, rotate every broker to the new password before relying on failover: while the locations hold different passwords a standby broker logs `different admin passwords` and keeps its current role (no takeover, no failback). Stored messages are kept. Rotate the password and keep the username; a new username adds a second admin.
+
+### Upgrading from 2.0.0
+
+Version 2.1.0 adds replication pairs to the two-location mirror and `mirror.sync`. Existing releases upgrade in place with their values unchanged.
+
+- **One-location pairs to two locations:** follow Adding a Second Location. Existing messages stay in the installed location.
+- **A mirrored release with single brokers** cannot turn replication on; install a new release against your existing GVC, move producers to it, let consumers drain the old one, then uninstall the old one.
+- **External access with two locations:** each broker's CNAME points at its own location's endpoint (see External Access). If your records point every broker at `GVC_ALIAS.cpln.app`, change them.
 
 ### Upgrading from 1.1.0
 
@@ -363,8 +426,8 @@ Single and mirrored releases otherwise upgrade in place with `replication.enable
 ### Scaling and Availability
 
 - **Single broker**: a restart is a short outage, and clients are refused until the broker is back.
-- **Replication**: when a serving broker stops, its backup takes over and every acknowledged message is kept. Brokers restart one at a time during upgrades, and a serving broker waits for a backup that is still copying its journal before it stops. Add pairs with `replication.pairs` (1 to 4) to share load; changing it restarts every broker in turn and the ZooKeeper servers, so clients are briefly interrupted.
-- **Two locations**: the mirror survives the loss of a location; see Takeover and Failback.
+- **Replication**: when a serving broker stops, its backup takes over and every acknowledged message is kept. Brokers restart one at a time during upgrades, and a serving broker waits for a backup that is still copying its journal before it stops. In one location, add pairs with `replication.pairs` (1 to 4) to share load; changing it restarts every broker in turn and the ZooKeeper servers, so clients are briefly interrupted.
+- **Two locations**: the mirror survives the loss of a location; see Takeover and Failback. With a pair in each location, a broker failing inside a location is also absorbed by its backup.
 - **Growing a volume**: changing `volumeset.capacity` does not resize an existing volume. Set `volumeset.autoscaling.enabled: true` to grow volumes as they fill, or grow a live volume with:
 
   ```bash
@@ -397,6 +460,15 @@ Single and mirrored releases otherwise upgrade in place with `replication.enable
   <Accordion title="A broker stops with FATAL naming its volume">
     The volume was written under the other layout: `replication.enabled` was turned on or off for an existing release. Set it back to its original value.
   </Accordion>
+  <Accordion title="Standby logs different admin passwords and never takes over">
+    The two locations hold different admin passwords, usually mid-rotation. The standby keeps its role until every broker runs the same password. Complete the rotation (see Rotating the Admin Password with Replication) so both locations match.
+  </Accordion>
+  <Accordion title="Sends hang with mirror.sync on">
+    With `mirror.sync: true` a send waits for the other location, and sends block in both locations while it is unreachable. Wait for the location to return, or set `mirror.sync: false` and upgrade (see Synchronous Mirror).
+  </Accordion>
+  <Accordion title="External clients reset at TLS for one location's brokers">
+    The brokers' CNAMEs point at `GVC_ALIAS.cpln.app`, which routes to one location's load balancer. Point each broker's CNAME at its own location's endpoint (see External Access).
+  </Accordion>
   <Accordion title="Messages sent from the web console disappear">
     A message sent to an address with no queue is dropped. List the queue under `queues`, or create it in the console before sending to it.
   </Accordion>
@@ -408,7 +480,8 @@ Single and mirrored releases otherwise upgrade in place with `replication.enable
 - **Choose `replication.enabled` at install.** Turning it on or off for an existing release is not supported; install a new release instead.
 - **Never turn `multiZone` or `zookeeper.multiZone` off once it has been on.** The servers would move away from the zones that hold their volumes; the wizard refuses it.
 - **`replication.pairs` only grows.** To remove a pair, drain it first (see Removing a Pair).
-- **No more than two locations, and no replication with two locations.**
+- **No more than two locations.** With two locations, replication runs exactly one pair per location; `replication.pairs` above 1 is for one location only.
+- **`mirror.sync: true` blocks sends in both locations while the other is unreachable.** Set it back to `false` and upgrade to write again.
 - **Consume each queue in one location at a time** in active-active mode, and make consumers idempotent in both modes.
 - **An upgrade that changes the workload restarts single and mirrored brokers at the same time**, so clients are refused until they are back. With replication they restart one at a time.
 - **A change that restarts the ZooKeeper servers** (a `zookeeper` setting, rotating `quorumPassword`, a ZooKeeper upgrade) makes each pair's serving broker hand over to its backup. Acknowledged messages are kept and clients on the AMQP `failover:` URL reconnect on their own.
