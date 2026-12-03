@@ -20,9 +20,9 @@ This template does not create a GVC. It deploys into an existing [GVC](/referenc
 | Workload | `RELEASE_NAME-twenty` | Twenty server — UI, REST and GraphQL API (stateful, `twenty.replicas` replicas, port `3000`) | — |
 | Workload | `RELEASE_NAME-twenty-worker` | Background worker — job queues and cron jobs (standard, fixed at 1 replica, no inbound access) | — |
 | Workload | `RELEASE_NAME-twenty-redis` | Bundled Redis — job queues and cache (stateful, fixed at 1 replica, port `6379`) | — |
-| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 18 (stateful) | `postgres.enabled: true` (default) |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 19, with a boot guard that refuses a data directory of another major (stateful) | `postgres.enabled: true` (default) |
 | Workload | `RELEASE_NAME-postgres-backup` | Scheduled logical database backup (cron) | `postgres.backup.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL 17 cluster (stateful, `postgresHA.replicas` replicas) | `postgresHA.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-ha` | Patroni PostgreSQL cluster, PostgreSQL 18 for new clusters; a cluster from 1.x keeps 17 (stateful, `postgresHA.replicas` replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-etcd` | etcd consensus store for Patroni (stateful) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint Twenty connects to (standard) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-backup` | Scheduled logical database backup (cron) | `postgresHA.backup.enabled: true` with `mode: logical` |
@@ -105,7 +105,7 @@ Once the three prerequisite secrets exist, install into your existing GVC with t
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/twenty \
-  --version 1.4.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set secrets.name=APP_KEY_SECRET_NAME \
   --set postgres.config.credentialsSecretName=my-twenty-db-credentials \
   --set redis.credentialsSecretName=my-twenty-redis
@@ -344,12 +344,15 @@ Redis is required — Twenty does not boot without `REDIS_URL` — and it runs a
 Enable exactly one of `postgres` (single instance, default) and `postgresHA` (highly available) — the chart refuses to render with both or neither. Twenty is wired to the active database automatically: the single instance directly, or the HAProxy leader endpoint in HA mode. In **both** modes the database credentials come from the prerequisite dictionary secret you created (see [Prerequisites](#prerequisites)), named by `postgres.config.credentialsSecretName` or `postgresHA.config.credentialsSecretName`; the bundled database initializes from it and Twenty connects with it.
 
 ```yaml
-# ─── Database: Single-instance PostgreSQL 18 (default) ────────────
+# ─── Database: Single-instance PostgreSQL 19 (default) ────────────
 # One Postgres workload — the light default. Disable this and enable postgresHA
 # for a redundant database tier.
 postgres:
   enabled: true
-  image: postgres:18          # PostgreSQL 18 (the HA path below runs 17 — the majors differ)
+  # PostgreSQL 19 for new installs. A release installed with an earlier version of this
+  # chart has PostgreSQL 18 data: keep image: postgres:18 in your values (this page,
+  # "Upgrading From 1.x").
+  image: postgres:19
   config:
     # REQUIRED PREREQUISITE SECRET (single-instance mode) — CREATE IT BEFORE YOU
     # INSTALL. If it does not exist the deployment WEDGES silently and looks like a
@@ -368,7 +371,7 @@ postgres:
 
   backup:                     # optional database backups — see Backing Up
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0   # tag must match the postgres major above
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0   # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *"
     resources:
       cpu: 100m
@@ -392,13 +395,14 @@ postgres:
       credentialsSecretName: my-twenty-minio-credentials
       prefix: postgres/backups
 
-# ─── Database: Highly Available PostgreSQL 17 (opt-in) ────────────
+# ─── Database: Highly Available PostgreSQL 18 (opt-in) ────────────
 # Deploys the postgres-highly-available template: 3 Patroni replicas, 3 etcd
 # replicas, and an HAProxy leader endpoint Twenty connects to. Enable this and
-# set postgres.enabled: false.
+# set postgres.enabled: false. New clusters run PostgreSQL 18; a cluster created
+# by an earlier version of this chart keeps PostgreSQL 17 (this page, "Upgrading From 1.x").
 postgresHA:
   enabled: false
-  image: controlplanecorporation/patroni-postgres:0.8 # pgvector 0.8.7 (CVE-2026-103484); 0.1-0.7 are refused
+  image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters (bundles 14-18); tags 0.1-0.7 are refused (CVE-2026-103484)
   config:
     # REQUIRED PREREQUISITE SECRET (HA mode) — the same kind of `dictionary`
     # secret as postgres.config.credentialsSecretName above (keys: username,
@@ -418,9 +422,9 @@ postgresHA:
     mode: logical             # logical or wal-g
     resources:
       cpu: 100m
-      memory: 128Mi
+      memory: 512Mi           # 128Mi OOMKills wal-g mid-backup
     logical:
-      image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0
+      image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0   # backs up PostgreSQL 17 and 18 clusters
       schedule: "0 2 * * *"
     walg:
       intervalSeconds: 21600
@@ -447,7 +451,7 @@ postgresHA:
 The other keys of the bundled [postgres](/template-catalog/templates/postgres) and [postgres-highly-available](/template-catalog/templates/postgres-highly-available) templates are available under `postgres.*` and `postgresHA.*`, with one exception: `postgresHA.proxy.enabled` must stay `true`, because the HAProxy endpoint is the address Twenty connects to.
 
 <Warning>
-Choose the database mode **before** you have data. The two paths run different PostgreSQL majors (18 and 17) on separate volume sets, so flipping `postgres.enabled` / `postgresHA.enabled` on a live release points Twenty at a different, empty database — your existing records are orphaned, not migrated. Moving between the modes is a dump and restore.
+Choose the database mode **before** you have data. The two paths run different PostgreSQL majors (19, and 18 for new HA installs) on separate volume sets, so flipping `postgres.enabled` / `postgresHA.enabled` on a live release points Twenty at a different, empty database — your existing records are orphaned, not migrated. Moving between the modes is a dump and restore.
 </Warning>
 
 <Warning>
@@ -523,7 +527,34 @@ Enable backups with `postgres.backup.enabled: true` or `postgresHA.backup.enable
         If you do not have one, [create a cloud account](/guides/create-cloud-account) for your AWS account. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an AWS IAM policy with the same bucket-scoped JSON shown under [Attachment Storage](#attachment-storage) (replace `YOUR_BUCKET_NAME` with the backup bucket), then set `backup.aws.policyName` to the policy's name.
+        Create an AWS IAM policy scoped to the backup bucket and set `backup.aws.policyName` to its name. The backup identity carries only this policy, so it needs the full action list below (replace `YOUR_BUCKET_NAME` with the backup bucket):
+
+        ```json
+        {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": [
+                        "s3:GetObject",
+                        "s3:PutObject",
+                        "s3:DeleteObject",
+                        "s3:ListBucket",
+                        "s3:GetObjectVersion",
+                        "s3:DeleteObjectVersion",
+                        "s3:GetBucketLocation",
+                        "s3:AbortMultipartUpload",
+                        "s3:ListBucketMultipartUploads",
+                        "s3:ListMultipartUploadParts"
+                    ],
+                    "Resource": [
+                        "arn:aws:s3:::YOUR_BUCKET_NAME",
+                        "arn:aws:s3:::YOUR_BUCKET_NAME/*"
+                    ]
+                }
+            ]
+        }
+        ```
       </Step>
     </Steps>
   </Tab>
@@ -762,7 +793,75 @@ The upgrade restarts the bundled PostgreSQL and Redis too (they now read the new
 
 ### Upgrading From 1.4.0 or Earlier
 
-1.4.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. Twenty itself restarts as on any upgrade, and its worker and bundled Redis restart with it; with a single Twenty server replica (the default) that is the longer interruption, because the old replica stops before the new one serves, and writes fail while Redis restarts. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.8` tag: tags `0.1` to `0.7` are refused at render. Twenty does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. Single-instance mode (`postgres`) is unchanged.
+1.4.1 moves the HA database (`postgresHA`) to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 (CVE-2026-103484). The fix takes effect when the upgrade restarts the Patroni members; existing data needs nothing. Nothing limits that rollout, so expect a brief interruption of writes while the leader changes. Twenty itself restarts as on any upgrade, and its worker and bundled Redis restart with it; with a single Twenty server replica (the default) that is the longer interruption, because the old replica stops before the new one serves, and writes fail while Redis restarts. Upgrade in a quiet window. If you pinned `postgresHA.image` in your values, set it to the `0.9` tag: tags `0.1` to `0.7` are refused at render. Twenty does not use the `vector` extension; if you created it yourself in a database, `\dx` keeps reporting the old version until you run `ALTER EXTENSION vector UPDATE;` there, which only updates that record. 1.4.1 left single-instance mode (`postgres`) unchanged; for 2.0.0 see [Upgrading From 1.x](#upgrading-from-1-x).
+
+### Upgrading From 1.x
+
+**Highly available database (`postgresHA.enabled: true`):** this version moves to the `postgres-highly-available` 3.0.0 template. New clusters run PostgreSQL 18; an existing cluster keeps PostgreSQL 17 in place, because the new image (`controlplanecorporation/patroni-postgres:0.9`) bundles PostgreSQL 14 to 18 and each member runs the version of its data directory. The upgrade needs no pin. What changes:
+
+- The database members restart one after another onto the new image (and the latest 17 minor release), so writes pause briefly while the leader changes. Twenty reconnects by itself.
+- If your values set `postgresHA.image`, use the `0.9` tag (`0.8` also keeps a 17 cluster running); tags `0.1` to `0.7` are refused at render.
+- The default logical backup image moves to `postgres-backup:18.2.0`, which backs up 17 and 18 clusters, and the backup job gets 512Mi of memory.
+- The backup identity no longer carries `aws::ReadOnlyAccess`. With AWS backups, **update your IAM policy to the action list in [Backing Up](#backing-up) before upgrading.**
+
+To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new Twenty release (same app key and database secret) in place of the second database release, and the old release's `-twenty` and `-twenty-worker` workloads stopped during the copy. Attachments move as in step 2 below.
+
+**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Twenty waits for its database (`twenty: waiting for Postgres`), and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/twenty --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side** (Twenty gets a new endpoint, and the CRM is down during the copy):
+
+1. Install this version as a NEW release in the same GVC with the **same** `secrets.name` (the app key decrypts the OAuth tokens, two-factor secrets and app variables stored in the database) and the same `postgres.config.credentialsSecretName` (the copied database role keeps its password). With `storage.type: s3`, use the same `storage.s3` settings: the attachments stay in the bucket, and the copied database points at them. Do not sign up in the new release.
+2. With `storage.type: local` only, copy the attachments through your machine while the old Twenty still runs (do this in a quiet window: a file uploaded after this step is not copied):
+
+   The files travel in 8 MB pieces, each checked against its checksum, because `cpln workload exec` can cut off long output without reporting an error. The old container needs free space in `/tmp` for one compressed copy of the files.
+
+   ```bash
+   OLD=OLD_RELEASE-twenty NEW=NEW_RELEASE-twenty GVC=GVC_NAME C=twenty
+   # pack the files in the old container, split them, and list each piece's checksum
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c \
+     'cd /app/packages/twenty-server/.local-storage && tar czf /tmp/copy.tgz --exclude=./.accesslog --exclude=./.config --exclude=./.stats . && cd /tmp && split -b 8m copy.tgz copypart. && rm copy.tgz && md5sum copypart.*; sleep 3' > copyparts.md5
+   # fetch each piece until its checksum matches (the trailing sleep lets all output arrive)
+   mkdir -p ./copyparts
+   while read -r sum name; do
+     until [ -f "./copyparts/$name" ] && [ "$(openssl md5 < "./copyparts/$name" | awk '{print $NF}')" = "$sum" ]; do
+       cpln workload exec $OLD --gvc $GVC --container $C -- sh -c "base64 /tmp/$name; sleep 5" </dev/null | base64 -d > "./copyparts/$name"
+     done
+   done < copyparts.md5
+   # upload the pieces, then unpack them only if every piece arrived intact
+   for f in ./copyparts/copypart.* ./copyparts.md5; do cpln cp "$f" "$NEW:/tmp/$(basename "$f")" --gvc $GVC --container $C; done
+   cpln workload exec $NEW --gvc $GVC --container $C -- sh -c \
+     'cd /tmp && md5sum -c copyparts.md5 && cat copypart.* | tar xzf - -C /app/packages/twenty-server/.local-storage && rm -f /tmp/copypart.* /tmp/copyparts.md5; sleep 3'
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c 'rm -f /tmp/copypart.* /tmp/copyparts.md5'
+   ```
+
+   If `md5sum -c` reports a piece as `FAILED`, nothing was unpacked: delete that piece from `./copyparts`, then run the fetch loop and the last three commands again.
+
+3. Stop the old Twenty, so nothing writes to its database: `cpln workload stop OLD_RELEASE-twenty --gvc GVC_NAME` and `cpln workload stop OLD_RELEASE-twenty-worker --gvc GVC_NAME`.
+4. Stop the new release's Twenty too (`cpln workload stop NEW_RELEASE-twenty --gvc GVC_NAME` and `cpln workload stop NEW_RELEASE-twenty-worker --gvc GVC_NAME`), then replace its empty database with a copy of the old one, from inside the new PostgreSQL container. The dump carries every schema (`core`, `public` and each `workspace_…`) and the extensions Twenty uses:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'export PGPASSWORD="$POSTGRES_PASSWORD"
+      psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -q \
+        -c "DROP DATABASE \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\"" &&
+      pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" |
+        psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+   ```
+
+   Then empty the new release's Redis cache, so nothing cached from the empty database survives: `cpln workload exec NEW_RELEASE-twenty-redis --gvc GVC_NAME --container redis -- sh -c 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning FLUSHALL'`.
+
+5. Start the new worker, then the server (`cpln workload start NEW_RELEASE-twenty-worker --gvc GVC_NAME`, then `cpln workload start NEW_RELEASE-twenty --gvc GVC_NAME`), sign in with your existing account, and check your records and an attachment.
+6. Move your custom domain (and `twenty.serverUrl`) to the new release, and update the redirect URLs of any Google or Microsoft app you connected for sign-in or email sync. Then uninstall the old release (this deletes its volumes; an S3 bucket is not touched).
 
 ### Scaling and Availability
 
@@ -871,6 +970,7 @@ The upgrade restarts the bundled PostgreSQL and Redis too (they now read the new
 
 ## Important Notes
 
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. An existing HA cluster keeps PostgreSQL 17 with no action. See [Upgrading From 1.x](#upgrading-from-1-x).
 - **Create all three prerequisite secrets before installing** — the app key (`secrets.name`, opaque, plain encoding), the database credentials and the Redis password. A missing one wedges the deployment silently; see [Prerequisites](#prerequisites).
 - **The app key is effectively write-once** — rotate it only with `secrets.fallbackName` set to the previous key, or stored OAuth tokens, TOTP secrets and app variables become undecryptable and everyone is logged out.
 - **Sign up immediately after install** — there is no seeded account, and on a public endpoint the first visitor to sign up becomes the workspace administrator. Install with `publicAccess.enabled: false` until you are ready if that is a concern.
@@ -878,7 +978,7 @@ The upgrade restarts the bundled PostgreSQL and Redis too (they now read the new
 - **Use only letters, digits, `-` and `_` in the database and Redis secrets** — both are embedded in connection URLs.
 - **Changing the database credentials secret does not change the database password** — PostgreSQL keeps the password it was initialized with. Rotate as described in [Rotating the Database Password](#rotating-the-database-password); in HA mode a leader switchover comes first.
 - **Rotating the Redis password needs a forced redeployment of Redis, the worker and the server** — see [Rotating the Redis Password](#rotating-the-redis-password).
-- **Choose the database mode before you have data** — the single-instance and HA paths run PostgreSQL 18 and 17 respectively on separate volume sets; switching is a dump and restore, not a values change.
+- **Choose the database mode before you have data** — the single-instance and HA paths run PostgreSQL 19 and 18 respectively on separate volume sets; switching is a dump and restore, not a values change.
 - **`twenty.replicas` above `1` requires `storage.type: s3`** — the shared local volume set cannot be snapshotted and lives in one location, so S3 is the production recommendation regardless of replica count.
 - **AWS S3 is keyless only** — use a cloud account plus a bucket-scoped IAM policy. Static keys are accepted only when `storage.s3.endpoint` points at an S3-compatible server.
 - **Give each release its own database and Redis secrets** — secret names are org-wide.

@@ -20,8 +20,8 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
 | Workload | `RELEASE_NAME-gitea` | Gitea server (stateful, 1 replica, container `gitea`): web UI, Git-over-HTTPS and package registry on HTTP `3000`; built-in SSH server on `2222` when SSH is enabled | — |
-| Workload | `RELEASE_NAME-postgres` | Bundled PostgreSQL 18 (stateful, 1 replica, container `postgresql`, TCP `5432`), wired to Gitea automatically | — |
-| Volume Set | `RELEASE_NAME-gitea-vs` | `/var/lib/gitea` — repositories, LFS objects, attachments and SSH host keys on an `ext4` general-purpose SSD volume; a final snapshot is taken when the volume set is deleted and kept 7 days | — |
+| Workload | `RELEASE_NAME-postgres` | Bundled PostgreSQL 19 (stateful, 1 replica, container `postgresql`, TCP `5432`), wired to Gitea automatically | — |
+| Volume Set | `RELEASE_NAME-gitea-vs` | `/var/lib/gitea` — repositories, LFS objects, attachments and SSH host keys on an `ext4` general-purpose SSD volume; snapshotted daily at 03:00 UTC and kept 7 days (`volumeset.snapshots.*`); a final snapshot is also taken when the volume set is deleted | — |
 | Volume Set | `RELEASE_NAME-pg-vs` | PostgreSQL data | — |
 | Secret | `RELEASE_NAME-gitea-bootstrap` | Opaque secret holding the admin-bootstrap script mounted into the Gitea container | — |
 | Identity | `RELEASE_NAME-gitea-identity` | Bound to the Gitea workload | — |
@@ -67,14 +67,14 @@ Two secrets must exist before you install. Secrets are org-level, so no GVC flag
     | `adminUsername` / `adminPassword` / `adminEmail` | The first site-admin account, created once at first boot. Its login form is on the public endpoint. |
     | `secretKey` | Encrypts 2FA secrets, access tokens and mirror credentials. Any random string. **Cannot be rotated.** |
     | `internalToken` | Shared token for Gitea's internal API. Any random string. |
-    | `jwtSecret` | Signs OAuth2 tokens. **Must be base64url of exactly 32 bytes** (43 characters, no padding). **Cannot be rotated.** |
+    | `jwtSecret` | Signs OAuth2 tokens. **Must be base64url of exactly 32 bytes, with no `=` padding** (43 characters). **Cannot be rotated.** |
 
     Set `gitea.auth.secretName` to this name. Read it back later with `cpln secret reveal GITEA_AUTH_SECRET_NAME -o yaml` — a bare `cpln secret reveal` prints only a summary table, not the values.
   </Step>
 </Steps>
 
 <Warning>
-**`jwtSecret` has a format constraint the other keys do not.** It must be base64url of exactly 32 bytes, or Gitea refuses to start. That is what `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` produces, and it is why the command pipes through `tr`. Do not substitute a hex string or a passphrase for this key.
+**`jwtSecret` has a format constraint the other keys do not.** It must be base64url of exactly 32 bytes, with no `=` padding. Gitea silently replaces any other value with a random key on every start, so issued OAuth2 tokens stop working at every restart. That is what `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` produces, and it is why the command pipes through `tr`. Do not substitute a hex string or a passphrase for this key.
 </Warning>
 
 <Warning>
@@ -100,7 +100,7 @@ Install the chart from the marketplace registry, pointing it at your two secrets
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/gitea \
-  --version 1.3.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set gitea.auth.secretName=GITEA_AUTH_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
@@ -159,7 +159,12 @@ volumeset:
     maxCapacity: 200 # maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # minimum free percentage that triggers scaling
     scalingFactor: 1.2 # how much to grow the volume when scaling is triggered
+  snapshots:
+    schedule: "0 3 * * *" # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d # how long each snapshot is kept
 ```
+
+The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule.
 
 The volume holds repositories, LFS objects, attachments and the built-in SSH server's host keys. Packages in the registry and LFS objects are stored here too, so size it for your artifacts, not just your source.
 
@@ -232,7 +237,7 @@ The database serves Gitea only and is unreachable from outside the GVC. Its cred
 
 ```yaml
 postgres:
-  image: postgres:18
+  image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18 (see Upgrading from 1.x)
   config:
     credentialsSecretName: my-gitea-db-credentials  # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -261,9 +266,9 @@ Every knob of the PostgreSQL template is available under `postgres.*`, including
 
 ```yaml
 postgres:
-  backup: # compatible with Postgres 17+
+  backup:
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0 # tag 18.1.0 = Postgres 18, 17.1.0 = Postgres 17
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *"   # daily at 2am UTC
 
     resources:
@@ -368,7 +373,7 @@ Back up the auth secret as well: `secretKey` is the only way to read the 2FA sec
 ### Restoring a Backup
 
 <Warning>
-**No restore path has been exercised end to end against this template.** The steps are built from the chart's configuration and the upstream procedure, which upstream itself describes as manual. Verify on a throwaway release before relying on them.
+Upstream describes this restore as a manual procedure. Rehearse it on a throwaway release before you depend on it.
 </Warning>
 
 Restore into a fresh release that points at the **same auth secret** the backup was taken under — a different `secretKey` makes the restored tokens and 2FA secrets unreadable. Then:
@@ -381,7 +386,7 @@ Restore into a fresh release that points at the **same auth secret** the backup 
      sh -c 'base64 -d | pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists'
    ```
 
-2. **Gitea volume.** Either restore the volume set snapshot taken earlier (`cpln volumeset snapshot restore` — check `--help`; not exercised here), or unpack a `gitea dump` archive and copy its `repos/` contents to `/var/lib/gitea/git/repositories` and its `data/` contents to `/var/lib/gitea/data` in the Gitea container, as described in the upstream [backup and restore guide](https://docs.gitea.com/administration/backup-and-restore).
+2. **Gitea volume.** Either restore the volume set snapshot taken earlier (`cpln volumeset snapshot restore RELEASE_NAME-gitea-vs --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME --location LOCATION --volume-index 0`), or unpack a `gitea dump` archive and copy its `repos/` contents to `/var/lib/gitea/git/repositories` and its `data/` contents to `/var/lib/gitea/data` in the Gitea container, as described in the upstream [backup and restore guide](https://docs.gitea.com/administration/backup-and-restore).
 
 3. **Regenerate hooks and restart.** After repositories are in place, run the upstream post-restore step and restart Gitea so it re-reads the database:
 
@@ -452,11 +457,64 @@ Then upgrade with `postgres.config.credentialsSecretName` set to that name and `
 
 The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), so Gitea can briefly lose its database; it reconnects by itself. The new version of a workload can also wait several minutes with `is not allowed to reveal the secret` in `get-deployments` while access to the new secret propagates; the previous version keeps serving meanwhile, and it clears by itself.
 
+### Upgrading from 1.x
+
+The bundled database now installs PostgreSQL 19, while a 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran). A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Gitea cannot reach its database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/gitea --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Move to PostgreSQL 19, side by side.** Gitea keeps its state in two places, and both move: the database (users, organizations, issues, pull requests, access tokens) and the volume at `/var/lib/gitea` (the Git repositories, LFS objects, attachments, packages, the OAuth2 signing key and, with `ssh.enabled`, the SSH host keys). The new release gets a new endpoint, and pushes pause during the copy.
+
+1. Install this version as a NEW release in the same GVC with the **same** `gitea.auth.secretName` (its `secretKey` decrypts the stored 2FA secrets, tokens and mirror credentials), the same `postgres.config.credentialsSecretName` and the same `ssh` settings. Gitea migrates an empty database in it and creates the admin account there; do not sign in or create anything.
+2. Copy the volume through your machine while the old Gitea is still running. Do this in a quiet window: anything pushed or uploaded after this step is not copied.
+
+   The files travel in 8 MB pieces, each checked against its checksum, because `cpln workload exec` can cut off long output without reporting an error. The old container needs free space in `/tmp` for one compressed copy of the volume. The copy leaves out `lost+found` (readable only by root) and the search index and work queues (`indexers`, `queues`); the unpack step deletes the new release's search index too, so Gitea rebuilds it from the copied database when it starts.
+
+   ```bash
+   OLD=OLD_RELEASE-gitea NEW=NEW_RELEASE-gitea GVC=GVC_NAME C=gitea
+   # pack the files in the old container, split them, and list each piece's checksum
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c \
+     'cd /var/lib/gitea && tar czf /tmp/copy.tgz --exclude=./lost+found --exclude=./indexers --exclude=./queues . && cd /tmp && split -b 8m copy.tgz copypart. && rm copy.tgz && md5sum copypart.*; sleep 3' > copyparts.md5
+   # fetch each piece until its checksum matches (the trailing sleep lets all output arrive)
+   mkdir -p ./copyparts
+   while read -r sum name; do
+     until [ -f "./copyparts/$name" ] && [ "$(openssl md5 < "./copyparts/$name" | awk '{print $NF}')" = "$sum" ]; do
+       cpln workload exec $OLD --gvc $GVC --container $C -- sh -c "base64 /tmp/$name; sleep 5" </dev/null | base64 -d > "./copyparts/$name"
+     done
+   done < copyparts.md5
+   # upload the pieces, then unpack them only if every piece arrived intact
+   for f in ./copyparts/copypart.* ./copyparts.md5; do cpln cp "$f" "$NEW:/tmp/$(basename "$f")" --gvc $GVC --container $C --no-preserve; done
+   cpln workload exec $NEW --gvc $GVC --container $C -- sh -c \
+     'cd /tmp && md5sum -c copyparts.md5 && rm -rf /var/lib/gitea/indexers && cat copypart.* | tar xzf - -C /var/lib/gitea && rm -f /tmp/copypart.* /tmp/copyparts.md5; sleep 3'
+   cpln workload exec $OLD --gvc $GVC --container $C -- sh -c 'rm -f /tmp/copypart.* /tmp/copyparts.md5'
+   ```
+
+   If `md5sum -c` reports a piece as `FAILED`, nothing was unpacked: delete that piece from `./copyparts`, then run the fetch loop and the last three commands again.
+
+3. Stop both Gitea workloads, so nothing writes to either database (the databases keep running): `cpln workload stop OLD_RELEASE-gitea --gvc GVC_NAME` and `cpln workload stop NEW_RELEASE-gitea --gvc GVC_NAME`.
+4. Replace the new release's database with the old one, from inside the new database container. The PostgreSQL 19 `pg_dump` reads the old server, `--clean --if-exists` first drops the objects both databases have (objects only the new database has stay), and `ON_ERROR_STOP` stops the copy at the first error instead of loading duplicate rows (if it stops on `cannot drop ... because other objects depend on it`, drop those objects in the new database and run it again). Gitea keeps everything in this one database, under the one user from the credentials secret:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+   ```
+
+5. Start the new Gitea with `cpln workload start NEW_RELEASE-gitea --gvc GVC_NAME`, sign in with your existing account, and check your repositories, issues and a clone.
+6. Clone URLs now name the new endpoint. Point your custom domain (and `ssh.domain`) at the new release, or update each clone with `git remote set-url origin NEW_URL`; with SSH, the copied host keys mean clients that reach it under the same host name see no host-key warning. OAuth2 applications and webhooks that point at the old endpoint need the new one. Then uninstall the old release (this deletes its volumes).
+
 ### Scaling and Availability
 
 - Gitea is pinned to one replica. Do not raise it — each replica would get its own repository volume, and there is no shared storage between them.
 - The first `cpln helm upgrade` after an install can restart the bundled database, so expect Gitea to be briefly unreachable during it. Treat every upgrade as a short planned outage.
-- A node failure reschedules the server and reattaches the same volume. The exposure is minutes of downtime, not data loss. The Gitea volume set takes one final snapshot when it is deleted, kept for seven days; it is not snapshotted on a schedule, so use the backup steps above for point-in-time copies.
+- A node failure reschedules the server and reattaches the same volume. The exposure is minutes of downtime, not data loss. The Gitea and database volume sets are snapshotted daily at 03:00 UTC and each snapshot is kept 7 days; use the backup steps above for copies you control.
 
 ### Troubleshooting
 
@@ -477,10 +535,10 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
     **Fix:** create the secret as in [Prerequisites](#prerequisites). The deployment recovers on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-gitea --gvc GVC_NAME`.
   </Accordion>
-  <Accordion title="Gitea restarts at startup complaining about the JWT secret">
-    **Symptom:** the container starts, exits, and `cpln logs` shows Gitea failing while decoding the OAuth2 `JWT_SECRET`.
+  <Accordion title="OAuth2 tokens stop working after every restart">
+    **Symptom:** OAuth2 sign-ins and issued OAuth2 tokens stop working each time the Gitea workload restarts.
 
-    **Cause:** the `jwtSecret` key in your auth secret is not base64url of exactly 32 bytes — a hex string or passphrase was used.
+    **Cause:** the `jwtSecret` key in your auth secret is not base64url of exactly 32 bytes without `=` padding — a hex string or passphrase was used. Gitea replaces such a value with a random key at every start.
 
     **Fix:** this key can be changed safely before any OAuth2 token has been issued. Regenerate it with `openssl rand -base64 32 | tr '+/' '-_' | tr -d '='`, update the secret, and run `cpln workload force-redeployment RELEASE_NAME-gitea --gvc GVC_NAME` — a running replica does not pick up a changed secret on its own.
   </Accordion>
@@ -531,10 +589,12 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 ## Important Notes
 
+- **Upgrading a 1.x release needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving to PostgreSQL 19 is a copy of the database and the repository volume into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading from 1.x turns on daily snapshots of the database volume** (and, from 1.3.0 or earlier, of the Gitea volume). Those versions never scheduled any. Set `volumeset.snapshots.schedule: ""` and `postgres.volumeset.snapshots.schedule: ""` to keep them off.
 - **Create both secrets before installing.** A reference to a secret that does not exist wedges the workload with no log output; see [Prerequisites](#prerequisites) for the one command that shows the reason.
 - **Rotating the database password needs `ALTER ROLE` plus a forced redeployment of `RELEASE_NAME-gitea`** — a running workload keeps the values it started with; see [Bundled Database](#bundled-database).
 - **Never rotate `secretKey` or `jwtSecret` after install.** The first makes stored 2FA secrets, tokens and mirror credentials permanently unreadable; the second invalidates issued OAuth2 tokens.
-- **`jwtSecret` must be base64url of exactly 32 bytes** — use the command in [Prerequisites](#prerequisites).
+- **`jwtSecret` must be base64url of exactly 32 bytes with no `=` padding** — use the command in [Prerequisites](#prerequisites).
 - **Give each Gitea release its own database credentials secret.** Secret names are org-wide.
 - **Public SSH and the public web UI cannot share the canonical endpoint** — SSH is off by default. See [Git-over-SSH](#git-over-ssh).
 - **Do not scale past one replica.** Replicas would each get a separate repository volume.

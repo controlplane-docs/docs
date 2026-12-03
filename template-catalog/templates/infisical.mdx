@@ -22,7 +22,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-redis` | Bundled Redis data nodes from the [redis](/template-catalog/templates/redis) template — cache and job queues (stateful, 3 replicas) | — |
 | Workload | `RELEASE_NAME-sentinel` | Redis Sentinel monitoring master `mymaster`, so the server follows a Redis failover without reconfiguration (stateful, 3 replicas) | — |
 | Workload | `RELEASE_NAME-postgres-backup` | Cron job that dumps the database to object storage on a schedule | `postgres.backup.enabled: true` |
-| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL data directory; takes no scheduled snapshots; a final snapshot is taken when the volume set is deleted and kept 7 days | — |
+| Volume set | `RELEASE_NAME-pg-vs` | PostgreSQL 19 data directory; snapshotted daily at 03:00 UTC and kept 7 days (`postgres.volumeset.snapshots.*`); a final snapshot is also taken when the volume set is deleted | — |
 | Secret | `RELEASE_NAME-redis-config`, `RELEASE_NAME-sentinel-config` | Redis and Sentinel configuration files for the bundled cache | — |
 | Identity | `RELEASE_NAME-infisical-identity` | Bound to the server workload | — |
 | Policy | `RELEASE_NAME-infisical-policy` | Grants that identity `reveal` on exactly the secrets the server reads: your database credentials secret, your root-of-trust secret, and the SMTP and Redis password secrets when configured | — |
@@ -88,7 +88,7 @@ Once both prerequisite secrets exist, install from the marketplace registry, poi
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/infisical \
-  --version 1.2.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set secrets.name=INFISICAL_KEYS_SECRET_NAME \
   --set postgres.config.credentialsSecretName=my-infisical-db-credentials
 ```
@@ -193,7 +193,7 @@ The database is the [postgres](/template-catalog/templates/postgres) template as
 
 ```yaml
 postgres:
-  image: postgres:18
+  image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18 (see Upgrading from 1.x)
   config:
     credentialsSecretName: my-infisical-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -209,6 +209,8 @@ postgres:
     provider: aws # aws | gcp | minio
 ```
 
+The database volume is snapshotted daily at 03:00 UTC and each snapshot kept 7 days by default (`postgres.volumeset.snapshots.schedule` and `retentionDuration`; `""` turns the schedule off).
+
 ### Bundled Redis
 
 Redis is required — the server does not boot without it, so there is no toggle to disable it. The bundled [redis](/template-catalog/templates/redis) template runs three data nodes and three Sentinels; the server connects through Sentinel (`REDIS_SENTINEL_HOSTS`, master `mymaster`), so a Redis failover is transparent to it. Redis holds only cache and queue state, never stored secrets, and runs without persistence.
@@ -223,18 +225,18 @@ redis:
         enabled: false # true = require AUTH, with the password from the secret below (wired into Infisical as REDIS_PASSWORD)
         name: "" # dictionary secret with the key `password`, e.g. my-infisical-redis — must exist BEFORE install
     resources:
-      cpu: 200m
-      memory: 256Mi
       minCpu: 80m
+      maxCpu: 200m
       minMemory: 128Mi
+      maxMemory: 256Mi
   sentinel:
     image: redis:7.4
     replicas: 3 # no `auth:` block — Sentinel auth (incl. a plaintext `auth.password`) is refused at render
     resources:
-      cpu: 200m
-      memory: 256Mi
       minCpu: 80m
+      maxCpu: 200m
       minMemory: 128Mi
+      maxMemory: 256Mi
 ```
 
 To require a Redis password, create a dictionary secret holding the key `password` **before** you install or upgrade, then set `redis.redis.auth.fromSecret.enabled: true` and `redis.redis.auth.fromSecret.name` to its name. Redis, Sentinel and the Infisical server all read it. Leave auth off for the authless default behind the same-GVC firewall.
@@ -401,7 +403,7 @@ Scheduled backups of the bundled PostgreSQL are off by default. Enabling `postgr
 A zero-length backup object is a failed run, not a backup. If the dump cannot reach the database, the upload still writes a near-empty gzip under a normal timestamped filename. Check the object size before you rely on one.
 </Warning>
 
-The dump is useless without the `ENCRYPTION_KEY` it was written under — every secret in it is encrypted with that key, which lives only in the secret you created. Back that secret up alongside the database. The PostgreSQL volume set `RELEASE_NAME-pg-vs` takes no scheduled [snapshots](/reference/volumeset); a final snapshot is taken when the volume set is deleted and kept 7 days.
+The dump is useless without the `ENCRYPTION_KEY` it was written under — every secret in it is encrypted with that key, which lives only in the secret you created. Back that secret up alongside the database. The PostgreSQL volume set `RELEASE_NAME-pg-vs` is [snapshotted](/reference/volumeset) daily at 03:00 UTC and each snapshot is kept 7 days; a final snapshot is also taken when the volume set is deleted.
 
 ### Restoring a Backup
 
@@ -415,7 +417,7 @@ gunzip -c BACKUP_FILE.sql.gz | base64 | cpln workload exec RELEASE_NAME-postgres
 Two constraints make this a planned operation: the archive contains `CREATE ROLE` and `CREATE DATABASE` statements, so a straight replay collides with the database the server already created and migrated on first boot; and no server replica may be connected while you drop and recreate that database before the replay.
 
 <Warning>
-This restore path has not been exercised against this template end to end. Rehearse it on a throwaway release before you depend on it. Restoring from a volume set snapshot is likewise unverified here.
+Rehearse this restore on a throwaway release before you depend on it. Restoring from a volume set snapshot is not covered here.
 </Warning>
 
 ### Upgrading from 1.0.0
@@ -456,6 +458,46 @@ cpln secret create-dictionary --name RELEASE_NAME-infisical-redis --entry passwo
 Your current password is `redis.redis.auth.password.value` of the 1.1.0 release, and also in `cpln secret reveal RELEASE_NAME-redis-auth-password -o yaml` until the upgrade deletes it. Upgrade with `redis.redis.auth.fromSecret.enabled: true`, `redis.redis.auth.fromSecret.name` set to the new name, and the `redis.redis.auth.password` block removed. Version 1.2.1 also refuses any `redis.sentinel.auth` setting, so remove that block too if your values carry one.
 
 The upgrade restarts the bundled PostgreSQL (and, with auth on, Redis) too, since they now read the new secrets, so Infisical briefly loses its database; it reconnects by itself. The new version of a workload can also wait for several minutes, with `get-deployments` reporting that it is not allowed to reveal the secret, while access to the new secret propagates; the previous version keeps serving meanwhile, and it clears by itself.
+
+### Upgrading from 1.x
+
+New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Infisical cannot reach its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
+```
+
+**Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/infisical --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+```
+
+**Rename the Redis and Sentinel limits:** 2.0.0 moves the bundled Redis to template version 3.9.2, which names the limits `maxCpu`/`maxMemory`. A values file that still sets `redis.redis.resources.cpu`/`memory` or `redis.sentinel.resources.cpu`/`memory` is refused at render, before anything changes; rename them. The Console upgrade wizard renames them for you. Redis stays on `redis:7.4`.
+
+**Move to PostgreSQL 19, side by side** (Infisical gets a new endpoint; secret reads and writes pause during the copy):
+
+1. Install this version as a NEW release in the same GVC with the **same** `secrets.name` and the same `postgres.config.credentialsSecretName` (plus your `smtp` and Redis password settings). The keys secret is what matters: every stored secret is encrypted with its `ENCRYPTION_KEY`, so a new release with new keys reads none of the copied data. Infisical initializes an empty database in the new release; do not sign up there.
+2. Stop both Infisical workloads, so nothing writes to either database (the databases keep running): `cpln workload stop OLD_RELEASE-infisical --gvc GVC_NAME` and `cpln workload stop NEW_RELEASE-infisical --gvc GVC_NAME`.
+3. Replace the new release's database with the old one, from inside the new PostgreSQL container. The PostgreSQL 19 `pg_dump` reads the old server, `--clean --if-exists` first drops the objects both databases have (objects only the new database has stay), and `ON_ERROR_STOP` stops the copy at the first error instead of loading duplicate rows. If it stops on `cannot drop ... because other objects depend on it`, drop those objects in the new database and run it again. Everything Infisical keeps is in this one database:
+
+   ```bash
+   cpln workload exec NEW_RELEASE-postgres --gvc GVC_NAME --container postgresql -- bash -c \
+     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h OLD_RELEASE-postgres.GVC_NAME.cpln.local -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -q'
+   ```
+
+4. Clear the new release's Redis, which still caches the empty install's settings and permissions, on the node that is currently the master (`LOCATION` is your GVC's location; nodes are numbered from 0 up to `redis.redis.replicas` minus one). Redis holds only caches and job queues, so nothing in the old Redis needs copying; jobs still queued there when you stopped Infisical are not carried over.
+
+   ```bash
+   for i in 0 1 2; do
+     cpln workload exec NEW_RELEASE-redis --gvc GVC_NAME --location LOCATION --container redis \
+       --replica "NEW_RELEASE-redis-$i" -- sh -c \
+       'a=${CUSTOM_REDIS_PASSWORD:+-a $CUSTOM_REDIS_PASSWORD}; if redis-cli --no-auth-warning $a ROLE | head -1 | grep -qx master; then redis-cli --no-auth-warning $a FLUSHALL; fi'
+   done
+   ```
+
+5. Start the new Infisical (`cpln workload start NEW_RELEASE-infisical --gvc GVC_NAME`), sign in with your existing account and check your projects and secrets. Then point everything that calls Infisical at the new endpoint, or move your custom domain and `infisical.siteUrl` to the new release: the CLI (`INFISICAL_API_URL` / `--domain`), SDKs, agents and operators, and the redirect URLs registered with any SSO or OAuth provider. Users, machine identities and their credentials are in the copied database; users sign in again on the new endpoint.
+6. Uninstall the old release (this deletes its volumes).
 
 ### Rotating the Redis Password
 
@@ -544,6 +586,8 @@ The bundled Redis is already highly available (three data nodes, three Sentinels
 
 ## Important Notes
 
+- **Upgrading a 1.x release needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release with the same keys secret. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading from 1.x turns on daily snapshots of the database volume.** Those versions never scheduled any. Set `postgres.volumeset.snapshots.schedule: ""` to keep them off.
 - **Create both prerequisite secrets before installing** — `secrets.name` must name an existing dictionary secret with `ENCRYPTION_KEY` and `AUTH_SECRET`, and `postgres.config.credentialsSecretName` one with `username`, `password` and `database`; with Redis auth on, the Redis password secret too. A missing secret wedges the deployment silently.
 - **`ENCRYPTION_KEY` and `AUTH_SECRET` are write-once — never rotate them.** A changed `ENCRYPTION_KEY` makes every stored secret unreadable; a changed `AUTH_SECRET` invalidates every session. Back both up outside Control Plane.
 - **Sign up right after install** — the first account becomes the server administrator and the form is open to anyone who can reach the endpoint. Then set **Signup mode** to **Disabled** in the Server Console.
