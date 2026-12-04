@@ -1,7 +1,7 @@
 ---
 title: NocoDB
 icon: /template-catalog/templates/icons/nocodb.png
-description: Deploy NocoDB, the open-source no-code database and Airtable alternative, on Control Plane. Single server with bundled PostgreSQL (single-instance by default, HA with one flag) and Redis, optional multi-replica on S3 attachment storage. Needs an existing GVC and three pre-created secrets.
+description: Deploy NocoDB, the open-source no-code database and Airtable alternative. Single server with bundled PostgreSQL (HA optional) and Redis, optional multi-replica on S3 attachments. Needs an existing GVC and four pre-created secrets, including the super admin.
 keywords: ['nocodb', 'airtable alternative', 'baserow alternative', 'teable alternative', 'no-code database', 'smart spreadsheet', 'grid kanban gallery', 'form builder', 'rest api database', 'low code app builder', 'webhooks', 'fair-code']
 ---
 
@@ -25,12 +25,12 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-etcd` | Consensus store for Patroni leader election (stateful, 3 replicas) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy leader endpoint NocoDB connects through in HA mode (standard) | `postgresHA.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job that backs up the HA database to object storage | `postgresHA.backup.enabled: true` with `mode: logical` |
-| Volume set | `RELEASE_NAME-nocodb-storage` | Local attachment storage, mounted at `/usr/app/data` only when `storage.type` is `local` | — |
+| Volume set | `RELEASE_NAME-nocodb-storage` | Local attachment storage, mounted at `/usr/app/data` only when `storage.type` is `local`; snapshotted daily at 03:00 UTC and kept 7 days | — |
 | Volume set | `RELEASE_NAME-nocodb-redis-vs` | Redis append-only file at `/data` | — |
-| Volume set | `RELEASE_NAME-pg-vs` | Single-instance PostgreSQL data directory; takes no scheduled snapshots; a final snapshot is taken when the volume set is deleted and kept 7 days | `postgres.enabled: true` (default) |
-| Volume set | `RELEASE_NAME-postgres-ha-vs`, `RELEASE_NAME-etcd-vs` | Per-replica Patroni and etcd data directories in HA mode | `postgresHA.enabled: true` |
+| Volume set | `RELEASE_NAME-pg-vs` | Single-instance PostgreSQL data directory; snapshotted daily at 03:00 UTC and kept 7 days; a final snapshot is also taken when the volume set is deleted | `postgres.enabled: true` (default) |
+| Volume set | `RELEASE_NAME-postgres-ha-vs`, `RELEASE_NAME-etcd-vs` | Per-replica Patroni and etcd data directories in HA mode; the Patroni volumes are snapshotted daily at 03:00 UTC and kept 7 days | `postgresHA.enabled: true` |
 | Identity | `RELEASE_NAME-nocodb-identity` | Bound to the NocoDB and Redis workloads; carries your AWS cloud account link in keyless S3 mode | — |
-| Policy | `RELEASE_NAME-nocodb-policy` | Grants that identity `reveal` on exactly the secrets it reads: your key, database credentials and Redis secrets, and your admin, S3-key, and SMTP secrets when configured | — |
+| Policy | `RELEASE_NAME-nocodb-policy` | Grants that identity `reveal` on exactly the secrets it reads: your key, super-admin, database credentials and Redis secrets, and your S3-key and SMTP secrets when configured | — |
 | Identity / Policy | `RELEASE_NAME-pg-identity`, `RELEASE_NAME-pg-policy` | Bound to the single-instance PostgreSQL and its backup job; `reveal` on the credentials secret only | `postgres.enabled: true` (default) |
 | Identity / Policy | `RELEASE_NAME-postgres-ha-identity`, `RELEASE_NAME-postgres-ha-policy`, `RELEASE_NAME-etcd-identity`, `RELEASE_NAME-etcd-policy` | The HA subchart's own identities and policies, plus its startup secrets (`RELEASE_NAME-patroni-startup`, `RELEASE_NAME-etcd-startup`, `RELEASE_NAME-postgres-proxy-startup`, `RELEASE_NAME-postgres-config`, `RELEASE_NAME-wal-g-backup-script`) | `postgresHA.enabled: true` |
 
@@ -38,7 +38,7 @@ Your prerequisite secrets are **not** created by the template — see [Prerequis
 
 ## Prerequisites
 
-Three [dictionary secrets](/guides/create-secret/dictionary) must exist **before** installing: NocoDB's two signing and encryption keys, the bundled database's credentials, and the bundled Redis password. The values never pass through Helm values.
+Four [dictionary secrets](/guides/create-secret/dictionary) must exist **before** installing: NocoDB's two signing and encryption keys, the super-admin account, the bundled database's credentials, and the bundled Redis password. The values never pass through Helm values.
 
 <Steps>
   <Step title="Create the database credentials secret">
@@ -74,8 +74,25 @@ Three [dictionary secrets](/guides/create-secret/dictionary) must exist **before
 
     Set `secrets.name` to this name. Secrets are org-level, so no GVC flag is involved.
   </Step>
-  <Step title="Back both values up outside Control Plane">
-    Both keys are write-once: rotating `NC_AUTH_JWT_SECRET` logs out every user, and changing `NC_CONNECTION_ENCRYPT_KEY` makes the stored credentials of external data sources undecryptable — upstream has no re-encryption path. Keep a copy somewhere safe.
+  <Step title="Create the super-admin secret">
+    NocoDB creates this account before it serves its first request, so nobody can claim a fresh instance from the sign-up page. The template refuses to render without it.
+
+    ```bash
+    cpln secret create-dictionary --name ADMIN_SECRET_NAME \
+      --entry NC_ADMIN_EMAIL=admin@example.com \
+      --entry NC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+    ```
+
+    Set `admin.secretName` to this name. The password must be at least 8 characters. Read it back to sign in:
+
+    ```bash
+    cpln secret reveal ADMIN_SECRET_NAME -o yaml
+    ```
+
+    `data.NC_ADMIN_PASSWORD` is the password. See [Super-Admin](#super-admin) for how NocoDB applies it.
+  </Step>
+  <Step title="Back both keys up outside Control Plane">
+    Both keys in the key secret are write-once: rotating `NC_AUTH_JWT_SECRET` logs out every user, and changing `NC_CONNECTION_ENCRYPT_KEY` makes the stored credentials of external data sources undecryptable — upstream has no re-encryption path. Keep a copy somewhere safe.
   </Step>
 </Steps>
 
@@ -89,21 +106,21 @@ cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml
 The message reads `The secret KEYS_SECRET_NAME no longer exists. Workload updates are paused until the secret is added or the reference to the secret removed.` Creating the secret lets the deployment recover on its own; `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME` skips the wait.
 </Warning>
 
-Everything else works with the defaults. Four optional features need their own setup first:
+Everything else works with the defaults. Three optional features need their own setup first:
 
 - **S3 attachment storage** (required for more than one replica) — an existing bucket plus either an AWS cloud account and bucket-scoped IAM policy, or a static-key secret for an S3-compatible server. See [Attachment Storage on S3](#attachment-storage-on-s3).
-- **Super-admin bootstrap** — a dictionary secret holding `NC_ADMIN_EMAIL` and `NC_ADMIN_PASSWORD`. See [Super-Admin Bootstrap](#super-admin-bootstrap).
 - **Authenticated SMTP** — a dictionary secret holding `NC_SMTP_USERNAME` and `NC_SMTP_PASSWORD`. See [Email](#email).
 - **Scheduled database backups** — a bucket and provider access for the bundled PostgreSQL. See [Backing Up](#backing-up).
 
 ## Installation
 
-Once your three secrets exist, install from the marketplace registry, pointing the chart at them:
+Once your four secrets exist, install from the marketplace registry, pointing the chart at them:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.0.0 --gvc GVC_NAME \
   --set secrets.name=KEYS_SECRET_NAME \
+  --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
   --set redis.credentialsSecretName=REDIS_SECRET_NAME
 ```
@@ -158,26 +175,31 @@ nocodb:
 ```yaml
 secrets:
   name: my-nocodb-secrets # dictionary secret with NC_AUTH_JWT_SECRET + NC_CONNECTION_ENCRYPT_KEY — MUST exist before install
-```
-
-### Super-Admin Bootstrap
-
-By default NocoDB seeds no account and the first person to sign up becomes the super admin. To create the account up front instead, put the credentials in a dictionary secret and reference it by name. The password must be at least 8 characters with an uppercase letter, a digit, and a special character.
-
-```yaml
 admin:
-  secretName: "" # empty = the first browser signup becomes super admin; set to a dictionary secret to bootstrap instead
+  secretName: my-nocodb-admin # dictionary secret with NC_ADMIN_EMAIL + NC_ADMIN_PASSWORD — MUST exist before install
 ```
 
-```bash
-cpln secret create-dictionary --name ADMIN_SECRET_NAME \
-  --entry NC_ADMIN_EMAIL=admin@example.com \
-  --entry NC_ADMIN_PASSWORD='YOUR-ADMIN-PASSWORD'
-```
+### Super-Admin
 
-<Warning>
-NocoDB re-applies these credentials on **every** boot. If the account's password is later changed in the UI, the next restart silently reverts it to the value in the secret. Either leave `admin.secretName` empty or treat the secret as the account's source of truth.
-</Warning>
+`admin.secretName` is required: an empty value fails the render. The dictionary secret holds `NC_ADMIN_EMAIL` and `NC_ADMIN_PASSWORD` (at least 8 characters; a shorter password makes NocoDB exit at boot) and is created as shown in [Prerequisites](#prerequisites).
+
+NocoDB reads both values at **every** start, not only the first:
+
+- **The secret is the source of truth for the super admin.** A password changed in the UI works until the next restart, then the secret's password applies again. To change the password, edit `NC_ADMIN_PASSWORD` in the secret, then redeploy so NocoDB picks it up. The redeploy also signs the super admin out of existing sessions.
+
+  ```bash
+  cpln secret edit ADMIN_SECRET_NAME
+  ```
+
+  `cpln secret edit` opens the secret as YAML in your editor.
+
+  ```bash
+  cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME
+  ```
+
+- **A different email renames the existing super admin.** Its bases and roles stay with it. If another account already uses the new email, NocoDB moves that account's base access to the super admin and deletes the account.
+
+Self-sign-up stays open until you turn on invite-only. A visitor who signs up gets a viewer account with no access to any workspace; the super admin can never be claimed from the sign-up page. See [First Run](#first-run) for the recommended setting.
 
 ### Attachment Storage
 
@@ -189,6 +211,9 @@ storage:
   local:
     volumeset:
       capacity: 10 # GiB (minimum 10); mounted at /usr/app/data
+      snapshots:
+        schedule: "0 3 * * *" # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+        retentionDuration: 7d # how long each snapshot is kept
   s3:
     bucket: my-nocodb-bucket
     region: us-east-1
@@ -201,11 +226,13 @@ storage:
   fileUploadSizeLimit: 20971520 # max single attachment size in BYTES; 20971520 = 20 MiB; applies to both storage modes
 ```
 
+The local attachment volume is snapshotted on that schedule (a 5-field cron in UTC with a single fixed minute; more frequent than hourly is refused at render). Deleting the volume set, as an uninstall does, takes a final snapshot whatever the schedule. The database volumes follow the same default, daily at 03:00 UTC with 7 days kept, through `postgres.volumeset.snapshots.schedule` and `postgresHA.volumeset.snapshots.schedule` (with `retentionDuration`); `""` turns a schedule off.
+
 `storage.fileUploadSizeLimit` is a **byte count**, not a size string. An upload over the limit is rejected with HTTP `413` and `File too large`, not truncated.
 
 ### Email
 
-SMTP is off by default and a default install works without it — the first visitor still creates the super-admin account and signs in with its password. Member invitations and password-reset emails, however, are delivered only by email.
+SMTP is off by default and a default install works without it — the super admin signs in with the password from the admin secret. Member invitations and password-reset emails, however, are delivered only by email.
 
 ```yaml
 smtp:
@@ -329,7 +356,7 @@ PostgreSQL reads its password from the secret only when its data is first initia
 | Public UI and API | `https://<canonical>.cpln.app` | Assigned automatically while `publicAccess.enabled` is `true`. Read it from `status.canonicalEndpoint` with `cpln workload get RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml`. |
 | Health and version | `/api/v1/health`, `/api/v1/version` | Unauthenticated, on the same host. |
 | Internal (same GVC) | `http://RELEASE_NAME-nocodb.GVC_NAME.cpln.local:8080` | Reachable per `internalAccess.type`. |
-| Login | The first account created after install, or the `admin.secretName` credentials | NocoDB ships no default account. |
+| Login | `NC_ADMIN_EMAIL` and `NC_ADMIN_PASSWORD` from your `admin.secretName` secret | Read the password with `cpln secret reveal SECRET_NAME -o yaml`. Other users join by invitation. |
 | PostgreSQL (single instance) | `RELEASE_NAME-postgres.GVC_NAME.cpln.local:5432` | `username` / `password` / `database` from `cpln secret reveal SECRET_NAME -o yaml`, where `SECRET_NAME` is your `postgres.config.credentialsSecretName`. |
 | PostgreSQL (HA mode) | `RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local:5432` | Same keys, from the secret named by `postgresHA.config.credentialsSecretName`. |
 | Redis | `RELEASE_NAME-nocodb-redis.GVC_NAME.cpln.local:6379` | Password is the `password` key of your `redis.credentialsSecretName` secret: `cpln secret reveal SECRET_NAME -o yaml`. |
@@ -342,7 +369,7 @@ cpln port-forward RELEASE_NAME-nocodb 8080:8080 --gvc GVC_NAME
 
 ### First Run
 
-NocoDB ships no default account. Unless you bootstrap one with `admin.secretName`, the first person to sign up becomes the super admin — and the signup form is open to anyone who can reach the endpoint.
+The super-admin account already exists when NocoDB starts, so nobody can claim a fresh instance from the sign-up page.
 
 <Steps>
   <Step title="Wait for the NocoDB workload to report ready">
@@ -352,11 +379,17 @@ NocoDB ships no default account. Unless you bootstrap one with `admin.secretName
     cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml
     ```
   </Step>
-  <Step title="Sign up and claim the super-admin account">
-    Browse to the canonical endpoint (or the port-forward URL) and create the first account. It receives the `super` role. Do this as soon as the workload is ready.
+  <Step title="Sign in as the super admin">
+    Browse to the canonical endpoint (or the port-forward URL) and sign in with `NC_ADMIN_EMAIL` and the password from your admin secret.
+
+    ```bash
+    cpln secret reveal ADMIN_SECRET_NAME -o yaml
+    ```
+
+    `data.NC_ADMIN_PASSWORD` is the password.
   </Step>
-  <Step title="Close signup">
-    Signup is open by default. Turn on invite-only in **Team & Settings** inside the app — it is an in-app setting, not a template value.
+  <Step title="Turn on invite-only sign-up">
+    Open the user menu, then **Admin Panel** and **Settings** (`admin?tab=settings` in the app URL), and enable **Allow signup only using invite url**. Until you do, anyone who can reach the endpoint can sign up for a viewer account that has no workspace access. It is an in-app setting, not a template value.
   </Step>
   <Step title="Configure email before inviting anyone">
     Member invitations and password resets are delivered only by email. Configure [SMTP](#email) before you invite your team.
@@ -668,7 +701,7 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --s
 **Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb --version 3.0.0 --gvc GVC_NAME -f my-values.yaml --set admin.secretName=ADMIN_SECRET_NAME --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (NocoDB gets a new endpoint; writes pause during the copy):
@@ -720,6 +753,40 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nocodb -
    ```
 
 6. Sign in with your existing account and check your bases, records and attachments. Point `nocodb.siteUrl` or your custom domain at the new release (invite and reset links use it), then uninstall the old release (this deletes its volumes).
+
+### Upgrading from 2.x
+
+Version 3.0.0 requires the super-admin secret. A 2.x release with `admin.secretName` empty let the first person to open the sign-up page become super admin, and the chart now refuses to render without the secret. A release that already set `admin.secretName` keeps it and needs no change.
+
+<Steps>
+  <Step title="Create the super-admin secret">
+    Put the email of your **current** super admin in `NC_ADMIN_EMAIL` (the User Management page, `account/users` in the app URL, lists it with a Super Admin badge). The password in the secret replaces the current one.
+
+    ```bash
+    cpln secret create-dictionary --name ADMIN_SECRET_NAME \
+      --entry NC_ADMIN_EMAIL=CURRENT_SUPER_ADMIN_EMAIL \
+      --entry NC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+    ```
+
+    A different email renames that account to it. If the new email belongs to another account, that account's base access moves to the super admin and the account is deleted.
+
+    **If the current super admin is not yours** (on 2.x a stranger could have claimed it), put your own email in `NC_ADMIN_EMAIL` instead. NocoDB renames that super admin to your email and sets the secret's password on it, so whoever claimed it can no longer sign in. The bases that account created stay with the renamed account, so review them, and check the User Management page for accounts you do not recognize.
+  </Step>
+  <Step title="Upgrade with the secret set">
+    Set `admin.secretName` to the secret's name (`--set admin.secretName=ADMIN_SECRET_NAME`, or in your values file) and pin `--version 3.0.0`. An upgrade that omits `admin.secretName` is not refused: the default is a placeholder name, so the workload waits for a secret that does not exist (see [Troubleshooting](#troubleshooting)).
+  </Step>
+  <Step title="Sign in with the secret's password">
+    ```bash
+    cpln secret reveal ADMIN_SECRET_NAME -o yaml
+    ```
+
+    Existing users, bases and invitations are unchanged. Then turn on invite-only sign-up as described in [First Run](#first-run).
+  </Step>
+</Steps>
+
+The NocoDB workload gains access to one more secret, and the new replica can wait for that grant to take effect. If `cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml` is not ready after 5 minutes, run `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME`.
+
+Upgrading from 2.0.0 or earlier also turns on the daily volume snapshots described under [Attachment Storage](#attachment-storage); earlier versions scheduled none. Set `storage.local.volumeset.snapshots.schedule`, `postgres.volumeset.snapshots.schedule` and `postgresHA.volumeset.snapshots.schedule` to `""` to keep them off.
 
 ### Rotating the Database Password
 
@@ -813,7 +880,7 @@ Live updates reach the browser over HTTP long-poll (`POST /jobs/listen`) backed 
   <Accordion title="Deployment never becomes ready and the logs are empty">
     **Symptom:** `cpln helm install` reported success, `cpln logs` returns nothing, and `cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml` shows `The secret KEYS_SECRET_NAME no longer exists. Workload updates are paused until the secret is added or the reference to the secret removed.` under `status.versions[].message`.
 
-    **Cause:** The key secret named by `secrets.name`, the database credentials secret or the Redis secret (`redis.credentialsSecretName`) does not exist. The same applies to an `admin.secretName`, `storage.s3.auth.secretName`, or `smtp.auth.secretName` that was set but never created. Check `RELEASE_NAME-nocodb-redis` and the database workload the same way.
+    **Cause:** The key secret named by `secrets.name`, the super-admin secret named by `admin.secretName`, the database credentials secret or the Redis secret (`redis.credentialsSecretName`) does not exist. The same applies to a `storage.s3.auth.secretName`, or `smtp.auth.secretName` that was set but never created. Check `RELEASE_NAME-nocodb-redis` and the database workload the same way.
 
     **Fix:** Create it (see [Prerequisites](#prerequisites)). The deployment recovers on its own once the secret exists; `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME` skips the wait.
   </Accordion>
@@ -881,27 +948,42 @@ Live updates reach the browser over HTTP long-poll (`POST /jobs/listen`) backed 
 
     **Fix:** Configure [Email](#email) with `smtp.enabled: true` (and `smtp.auth.secretName` for an authenticated relay), then re-send the invitation.
   </Accordion>
+  <Accordion title="Render fails because admin.secretName is required">
+    **Symptom:** `nocodb: admin.secretName is required from 3.0.0` followed by the steps to keep an existing super admin.
+
+    **Cause:** `admin.secretName` is set to an empty value, typically carried over from a 2.x values file.
+
+    **Fix:** Create the secret and set its name as described in [Upgrading from 2.x](#upgrading-from-2x).
+  </Accordion>
+  <Accordion title="NocoDB exits at boot with Invalid admin password">
+    **Symptom:** The NocoDB workload restarts repeatedly and its logs show `Invalid admin password`.
+
+    **Cause:** `NC_ADMIN_PASSWORD` in the admin secret is shorter than 8 characters.
+
+    **Fix:** Set a longer password with `cpln secret edit ADMIN_SECRET_NAME`, then run `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME`.
+  </Accordion>
   <Accordion title="Super-admin password reverts after a restart">
     **Symptom:** A password changed in the UI stops working after the workload restarts; the previous one works again.
 
     **Cause:** `admin.secretName` is set, and NocoDB re-applies `NC_ADMIN_EMAIL` and `NC_ADMIN_PASSWORD` from that secret on every boot.
 
-    **Fix:** Either clear `admin.secretName` after the first boot, or change the password in the secret (then run `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME` so the new value is picked up) and treat the secret as the source of truth.
+    **Fix:** Change the password in the secret with `cpln secret edit ADMIN_SECRET_NAME`, then run `cpln workload force-redeployment RELEASE_NAME-nocodb --gvc GVC_NAME` so the new value is picked up. The secret is the source of truth.
   </Accordion>
 </AccordionGroup>
 
 ## Important Notes
 
+- **`admin.secretName` is required** — create the super-admin secret before installing; the chart refuses an empty value. Upgrading a 2.x release without one: see [Upgrading from 2.x](#upgrading-from-2x).
 - **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); an existing HA cluster keeps PostgreSQL 17 with no action. See [Upgrading from 1.x](#upgrading-from-1-x).
-- **Create the key, database credentials and Redis secrets before installing** — `secrets.name` must name an existing dictionary secret holding `NC_AUTH_JWT_SECRET` and `NC_CONNECTION_ENCRYPT_KEY`. A missing secret wedges the deployment silently; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml` names it.
+- **Create the key, super-admin, database credentials and Redis secrets before installing** — `secrets.name` must name an existing dictionary secret holding `NC_AUTH_JWT_SECRET` and `NC_CONNECTION_ENCRYPT_KEY`. A missing secret wedges the deployment silently; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-nocodb --gvc GVC_NAME -o yaml` names it.
 - **Both keys are write-once** — rotating `NC_AUTH_JWT_SECRET` logs out every user, and changing `NC_CONNECTION_ENCRYPT_KEY` makes the stored credentials of external data sources undecryptable. Back both values up outside Control Plane.
-- **Sign up immediately after install** — signup is open by default, so the first visitor to sign up becomes the super admin. Then turn on invite-only in **Team & Settings**.
+- **Turn on invite-only sign-up after your first sign-in** — user menu, **Admin Panel**, **Settings**, **Allow signup only using invite url**. Until then a visitor can sign up for a viewer account with no workspace access; the super admin is never up for grabs.
 - **With SMTP off, invitations and password resets cannot be delivered** — configure `smtp.*` before inviting collaborators.
 - **`nocodb.replicas` above `1` requires `storage.type: s3`** — local attachments are per-replica; the chart refuses to render the combination.
 - **AWS S3 is keyless only** — a cloud account plus a bucket-scoped IAM policy; static keys are accepted only with an S3-compatible `storage.s3.endpoint`.
 - **`storage.fileUploadSizeLimit` is a byte count** — the default `20971520` is 20 MiB; over-limit uploads are rejected with `413`, not truncated.
 - **Webhooks to same-GVC targets are blocked by default** — set `nocodb.allowLocalWebhooks: true` to fire webhooks at other workloads in your GVC.
-- **`admin.secretName` re-applies on every boot** — a password changed in the UI reverts at the next restart. Leave it empty or treat the secret as the source of truth.
+- **The super-admin secret re-applies on every boot** — a password changed in the UI reverts at the next restart, and a different `NC_ADMIN_EMAIL` renames the existing super admin. Change the password in the secret, then force a redeployment.
 - **Database and Redis credentials use only letters, digits, `-`, and `_`** — they are embedded in connection URLs. Rotating the database password needs `ALTER ROLE` plus a forced redeployment of NocoDB; rotating the Redis password needs a forced redeployment of both Redis and NocoDB — see [Rotating the Database Password](#rotating-the-database-password) and [Rotating the Redis Password](#rotating-the-redis-password).
 - **Enable exactly one database** — `postgres` (PostgreSQL 19, default) or `postgresHA` (PostgreSQL 18 for new clusters; a 1.x cluster keeps 17). Choose before you have data; switching is a dump and restore.
 - **Give each release its own database and Redis secrets** — secret names are org-wide, so two releases pointed at one secret share a password.
