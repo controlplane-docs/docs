@@ -132,7 +132,7 @@ A workload without firewall config cannot reach its database, be reached by user
 
 - **Workload type is immutable.** Changing type requires delete + recreate. Capture state first: `cpln workload get NAME --gvc GVC -o yaml-slim > NAME.bak.yaml`.
 - **Capacity AI** works on every workload type (on by default for Standard, Serverless, and Cron; Stateful and VM default off through the API but on through Terraform and Pulumi). It is incompatible with: CPU autoscaling, multi-metric autoscaling, GPUs.
-- **Cron** deploys to ALL GVC locations; `suspend` in `spec.localOptions` is the only per-location override that applies. `spec.job` with `schedule` required; probes, autoscaling, `timeoutSeconds`, `debug` ignored. `capacityAI` applies and is on by default, taking effect at the next scheduled run.
+- **Cron** deploys to ALL GVC locations; `suspend` in `spec.localOptions` is the only per-location override that applies. `spec.job` with `schedule` required; probes, autoscaling, `timeoutSeconds`, `debug` ignored. `capacityAI` applies and is on by default, taking effect at the next scheduled run. Suspending (globally or per location) stops scheduled runs still in progress there (`removed` in job history); Run Now executions keep running.
 - **Workload name** max 49 chars; cannot end with `-headless`.
 - For container name reservations, probe XOR rules, GPU constraints, and full validation, fetch [/reference/workload/general](https://docs.controlplane.com/reference/workload/general) when authoring manifests.
 
