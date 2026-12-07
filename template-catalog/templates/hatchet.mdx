@@ -1,0 +1,332 @@
+---
+title: Hatchet
+icon: /template-catalog/templates/icons/hatchet.png
+description: Hatchet task queue and durable workflow engine with a dashboard, REST API, and gRPC engine for your own workers, on highly available PostgreSQL by default. Deploys into an existing GVC. Three prerequisite secrets (encryption keys, admin login, database credentials) must exist first.
+keywords: ['hatchet', 'task queue', 'workflow engine', 'durable execution', 'background jobs', 'job queue', 'celery alternative', 'bullmq alternative', 'sidekiq alternative', 'temporal alternative', 'dag workflows', 'cron jobs', 'ai agent workflows']
+---
+
+## Overview
+
+Hatchet is an open-source (MIT) task queue and durable workflow engine. Your code defines tasks and workflows with the Python, TypeScript, Go, or Ruby SDK, and Hatchet queues, retries, schedules, and records every run. This template runs the Hatchet engine, its REST API, and the dashboard on highly available PostgreSQL by default. Your workers are your own code and connect to the engine over gRPC.
+
+<Note>
+This template does not create a GVC. It deploys into an existing GVC that you already have, and that GVC should have exactly one location because the bundled database runs in one location.
+</Note>
+
+### What Gets Created
+
+| Resource | Name | Purpose | Optional |
+|---|---|---|---|
+| Workload | `RELEASE_NAME-hatchet-engine` | gRPC engine workers connect to on port 7070 (standard, `engine.replicas` 1-3), with a `bootstrap` container that applies database migrations, creates the admin account on first start, and holds the `hatchet-admin` CLI | — |
+| Workload | `RELEASE_NAME-hatchet` | Dashboard and REST API on port 80 (standard, `dashboard.replicas` 1-2), public by default with login required | — |
+| Workload | `RELEASE_NAME-hatchet-example-worker` | Hatchet's load-test worker with sample workflows | `exampleWorker.enabled: true` |
+| Identity | `RELEASE_NAME-hatchet-identity` | Workload identity used to read your secrets | — |
+| Policy | `RELEASE_NAME-hatchet-policy` | Grants the identity `reveal` on exactly the secrets the chart mounts | — |
+| Workload | `RELEASE_NAME-postgres-ha` | PostgreSQL 18 with Patroni, 3 replicas, and a volume set per replica | `postgresHA.enabled: true` (default) |
+| Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy endpoint that always points at the PostgreSQL leader | `postgresHA.enabled: true` (default) |
+| Workload | `RELEASE_NAME-etcd` | etcd, 3 replicas, for Patroni leader election | `postgresHA.enabled: true` (default) |
+| Workload | `RELEASE_NAME-postgres` | Single-instance PostgreSQL 19 with one volume set | `postgres.enabled: true` |
+
+Every task, run, event, and account lives in PostgreSQL, so the Hatchet workloads are stateless. Hatchet also uses PostgreSQL as its message queue. Self-signup is off: only accounts you create can log in.
+
+## Prerequisites
+
+<Steps>
+  <Step title="Generate the encryption keys and create the keys secret">
+    Hatchet encrypts stored secrets and signs API tokens with [Tink](https://developers.google.com/tink) keysets that only its own CLI creates. Generate them with Docker, then create a **dictionary** secret:
+
+    ```bash
+    mkdir hatchet-keys
+    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/hatchet-keys:/k" \
+      ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.120.24 \
+      /hatchet/hatchet-admin keyset create-local-keys --key-dir /k
+    cpln secret create-dictionary --name KEYS_SECRET_NAME \
+      --entry masterKeyset="$(cat hatchet-keys/master.key)" \
+      --entry jwtPrivateKeyset="$(cat hatchet-keys/private_ec256.key)" \
+      --entry jwtPublicKeyset="$(cat hatchet-keys/public_ec256.key)" \
+      --entry cookieSecrets="$(openssl rand -hex 16) $(openssl rand -hex 16)"
+    ```
+
+    Keep `hatchet-keys/` somewhere safe. Never change this secret after install: a new keyset invalidates every API token and every value Hatchet has encrypted.
+
+    Set `keys.secretName` to this name.
+  </Step>
+  <Step title="Create the admin account secret">
+    Create a **dictionary** secret with the dashboard login. The password needs 8-64 characters with an upper-case letter, a lower-case letter, and a digit. Hatchet creates the account on first start only.
+
+    ```bash
+    cpln secret create-dictionary --name ADMIN_SECRET_NAME \
+      --entry email=admin@example.com \
+      --entry password="Hx7$(openssl rand -hex 16)"
+    ```
+
+    Set `admin.secretName` to this name.
+  </Step>
+  <Step title="Create the database credentials secret">
+    Create a **dictionary** secret with the keys `username`, `password`, and `database`. The bundled PostgreSQL initializes with these credentials and Hatchet connects with them.
+
+    ```bash
+    cpln secret create-dictionary --name DB_CREDENTIALS_SECRET_NAME \
+      --entry username=hatchet \
+      --entry password="$(openssl rand -hex 32)" \
+      --entry database=hatchet
+    ```
+
+    Set `postgresHA.config.credentialsSecretName` to this name, or `postgres.config.credentialsSecretName` when you use the single-instance database.
+  </Step>
+  <Step title="Optional email server">
+    For member invites and failure alert emails you need an SMTP server. If it requires authentication, create a **dictionary** secret with the keys `username` and `password` and set `smtp.credentialsSecretName` to its name.
+  </Step>
+</Steps>
+
+<Warning>
+All three secrets must exist **before** you install. If one does not, the deployment waits silently. A missing database secret holds the database and the dashboard as well as the engine. The only place the missing secret is named is `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-hatchet-engine --gvc GVC_NAME -o yaml`. After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment WORKLOAD_NAME --gvc GVC_NAME` on each waiting workload.
+</Warning>
+
+A malformed admin or keys secret stops the `bootstrap` container with a `FATAL:` line that names the problem.
+
+## Installation
+
+Name the three secrets from [Prerequisites](#prerequisites):
+
+```bash
+cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/hatchet \
+  --version 1.0.0 --gvc GVC_NAME \
+  --set keys.secretName=KEYS_SECRET_NAME \
+  --set admin.secretName=ADMIN_SECRET_NAME \
+  --set postgresHA.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
+```
+
+To use the single-instance database, add `--set postgresHA.enabled=false --set postgres.enabled=true` and name the secret under `postgres.config.credentialsSecretName` instead.
+
+To install, follow the instructions for your preferred method:
+
+<CardGroup cols={2}>
+    <Card title="UI" href="/template-catalog/install-manage/ui" icon="laptop">
+    Browse, install, and manage templates visually
+    </Card>
+    <Card title="CLI" href="/template-catalog/install-manage/cli" icon="terminal">
+    Manage templates from your terminal
+    </Card>
+    <Card title="Terraform" href="/template-catalog/install-manage/terraform" icon={<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><g fill-rule="evenodd"><path d="M77.941 44.5v36.836L46.324 62.918V26.082zm0 0" fill="#5c4ee5"/><path d="M81.41 81.336l31.633-18.418V26.082L81.41 44.5zm0 0" fill="#4040b2"/><path d="M11.242 42.36L42.86 60.776V23.941L11.242 5.523zm0 0M77.941 85.375L46.324 66.957v36.82l31.617 18.418zm0 0" fill="#5c4ee5"/></g></svg>}>
+    Declare templates in your Terraform configurations
+    </Card>
+    <Card title="Pulumi" href="/template-catalog/install-manage/pulumi" icon={<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" id="Pulumi-Icon--Streamline-Svg-Logos" height="24" width="24">
+        <desc>
+            Pulumi Icon Streamline Icon: https://streamlinehq.com
+        </desc>
+        <path fill="#f26e7e" d="M4.683025 13.3318c0.869125 -0.5018 0.870575 -2.1264 0.003225 -3.62865s-2.27504 -2.313275 -3.1441725 -1.811475C0.672945 8.3935 0.6715 10.0181 1.53885 11.52035c0.86735 1.502275 2.27505 2.313275 3.144175 1.81145Zm0.0052 3.2167c0.86735 1.502275 0.865925 3.126875 -0.003225 3.628675 -0.86915 0.5018 -2.2768275 -0.309225 -3.144175 -1.81145 -0.8673525 -1.50225 -0.8659075 -3.126875 0.003225 -3.628675 0.8691325 -0.5018 2.276825 0.309225 3.144175 1.81145Zm5.922875 3.4243c0.86735 1.50225 0.8659 3.126775 -0.003225 3.62875 -0.869125 0.501775 -2.27685 -0.309325 -3.1442 -1.81155 -0.867325 -1.50225 -0.865875 -3.12685 0.00325 -3.628675 0.869125 -0.5018 2.276825 0.309225 3.144175 1.811475Zm-0.001925 -6.845275c0.86735 1.50225 0.8659 3.12685 -0.003225 3.628675 -0.869125 0.5018 -2.276825 -0.309225 -3.144175 -1.811475 -0.86735 -1.50225 -0.8659 -3.12685 0.003225 -3.62865 0.869125 -0.501825 2.276825 0.3092 3.144175 1.81145Z" stroke-width="0.25"></path>
+        <path fill="#8a3391" d="M22.45775 11.524125c0.86725 -1.502225 0.865925 -3.12685 -0.003225 -3.62865 -0.869125 -0.501825 -2.276825 0.3092 -3.144175 1.811475 -0.86735 1.50225 -0.8659 3.126825 0.003225 3.62865 0.869125 0.501825 2.276825 -0.3092 3.144175 -1.811475Zm0.000175 3.2151c0.869075 0.5018 0.870625 2.1264 0.003225 3.62865 -0.86735 1.50225 -2.27505 2.313275 -3.144175 1.81145 -0.869125 -0.5018 -0.870575 -2.126425 -0.003225 -3.62865 0.86735 -1.50225 2.27505 -2.313275 3.144175 -1.81145ZM16.536225 18.157875c0.86915 0.501825 0.8706 2.126425 0.00325 3.628675 -0.86735 1.502125 -2.275075 2.313225 -3.1442 1.81145 -0.869125 -0.50175 -0.870575 -2.126425 -0.003225 -3.62865 0.867375 -1.502275 2.27505 -2.3133 3.144175 -1.811475Zm-0.003325 -6.843775c0.869125 0.5018 0.870575 2.126425 0.003225 3.628675s-2.27505 2.313275 -3.1442 1.811475c-0.869125 -0.501825 -0.870575 -2.126425 -0.003225 -3.628675 0.86735 -1.502275 2.27505 -2.313275 3.1442 -1.811475Z" stroke-width="0.25"></path>
+        <path fill="#f7bf2a" d="M15.138225 2.06721c0 1.003615 -1.40625 1.817215 -3.14095 1.817215 -1.7347 0 -3.14095 -0.8136 -3.14095 -1.817215C8.856325 1.06359 10.262575 0.25 11.997275 0.25c1.7347 0 3.14095 0.81359 3.14095 1.81721ZM9.2166 5.482375c0 1.003625 -1.40625 1.8172 -3.14095 1.8172 -1.7347 0 -3.14095 -0.813575 -3.14095 -1.8172s1.40625 -1.817225 3.14095 -1.817225c1.7347 0 3.14095 0.8136 3.14095 1.817225Zm8.71005 1.8172c1.7347 0 3.14095 -0.813575 3.14095 -1.8172s-1.40625 -1.817225 -3.14095 -1.817225c-1.7347 0 -3.14095 0.8136 -3.14095 1.817225s1.40625 1.8172 3.14095 1.8172Zm-2.788425 1.605625c0 1.003625 -1.40625 1.8172 -3.14095 1.8172 -1.7347 0 -3.14095 -0.813575 -3.14095 -1.8172 0 -1.0036 1.40625 -1.8172 3.14095 -1.8172 1.7347 0 3.14095 0.8136 3.14095 1.8172Z" stroke-width="0.25"></path>
+        </svg>}>
+    Declare templates in your Pulumi programs
+    </Card>
+</CardGroup>
+
+## Configuration
+
+### Hatchet
+
+```yaml
+images:
+  repository: ghcr.io/hatchet-dev/hatchet
+  tag: v0.120.24
+engine:
+  replicas: 1 # 1-3. 2+ keeps tasks dispatching while a replica restarts (README Important Notes)
+  resources:
+    minCpu: 250m
+    minMemory: 512Mi
+    maxCpu: 1000m
+    maxMemory: 1Gi
+  publicAccess:
+    enabled: false # true: workers anywhere connect to the engine's canonical endpoint on :443 over TLS (README Connecting)
+    allowedCIDRs: # IP ranges allowed to reach the public engine; every call still needs an API token
+      - 0.0.0.0/0
+dashboard:
+  replicas: 1 # 1-2
+  resources:
+    minCpu: 100m
+    minMemory: 256Mi
+    maxCpu: 500m
+    maxMemory: 512Mi
+  publicAccess:
+    enabled: true # signup is off: only accounts you create can log in. false = API reachable internally only, no browser login
+    allowedCIDRs: # IP ranges allowed to open the dashboard
+      - 0.0.0.0/0
+```
+
+Raise `images.tag` forward only: Hatchet's database migrations are one-way.
+
+### Secrets
+
+```yaml
+admin:
+  secretName: my-hatchet-admin
+keys:
+  secretName: my-hatchet-keys
+```
+
+The database credentials secret is named under `postgresHA.config` or `postgres.config` (see Database).
+
+### Email
+
+```yaml
+smtp:
+  enabled: false
+  serverAddress: change-me-smtp.example.com:587 # host:port; STARTTLS is used when the server offers it
+  fromEmail: change-me@example.com
+  fromName: Hatchet
+  supportEmail: change-me@example.com
+  credentialsSecretName: ""
+```
+
+### Example Worker
+
+```yaml
+exampleWorker:
+  enabled: false
+```
+
+The example worker creates its own API token at start and registers sample workflows. It starts no runs itself: open **Workflows** in the dashboard and trigger one to watch a run end to end.
+
+### Access
+
+```yaml
+internalAccess: # internal firewall for the engine (gRPC :7070) and dashboard (:80)
+  type: same-gvc # options: none, same-gvc, same-org, workload-list; this chart's own workloads are always allowed
+  workloads: [] # used with workload-list
+```
+
+### Database
+
+Highly available PostgreSQL is the default. Set `postgresHA.enabled: false` and `postgres.enabled: true` for a single instance.
+
+```yaml
+postgresHA:
+  enabled: true
+  image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters
+  config:
+    credentialsSecretName: my-hatchet-db-credentials
+  replicas: 3
+  volumeset:
+    capacity: 10 # initial capacity in GiB per replica (minimum is 10)
+postgres:
+  enabled: false
+  image: postgres:19
+  resources:
+    minCpu: 250m
+    minMemory: 512Mi
+    maxCpu: 1
+    maxMemory: 1Gi
+  config:
+    credentialsSecretName: my-hatchet-db-credentials
+  volumeset:
+    capacity: 10 # initial capacity in GiB (minimum is 10)
+```
+
+Every other key under `postgresHA` and `postgres`, including `backup`, passes through to the [postgres-highly-available](/template-catalog/templates/postgres-highly-available) and [postgres](/template-catalog/templates/postgres) templates. Keep PgBouncer off: Hatchet's queue relies on LISTEN/NOTIFY, and the chart refuses to render with it on.
+
+## Connecting
+
+| What | Address | Notes |
+|---|---|---|
+| Dashboard in a browser | `status.canonicalEndpoint` of `RELEASE_NAME-hatchet` | Read it with `cpln workload get RELEASE_NAME-hatchet --gvc GVC_NAME -o yaml`. Log in with the `email` and `password` from the admin secret (`cpln secret reveal ADMIN_SECRET_NAME -o yaml`). |
+| Workers in the same GVC | `RELEASE_NAME-hatchet-engine.GVC_NAME.cpln.local:7070` | Set `HATCHET_CLIENT_HOST_PORT` to this address and `HATCHET_CLIENT_TLS_STRATEGY=none`; the platform encrypts the hop. |
+| Workers elsewhere | `status.canonicalEndpoint` of `RELEASE_NAME-hatchet-engine` on port 443 | Requires `engine.publicAccess.enabled: true`. Use the SDK's default TLS. |
+| Services calling the REST API internally | `http://RELEASE_NAME-hatchet.GVC_NAME.cpln.local/api/v1/...` | Send an API token. |
+
+Workers authenticate with `HATCHET_CLIENT_TOKEN`. A token carries the engine address workers dial, so after changing `engine.publicAccess.enabled`, create new tokens or set `HATCHET_CLIENT_HOST_PORT` on the worker.
+
+### Creating API Tokens
+
+Create a token in the dashboard under Settings, API Tokens, or from the CLI. Use `RELEASE_NAME-hatchet-engine` as `WORKLOAD_NAME`:
+
+```bash
+cpln workload exec WORKLOAD_NAME --gvc GVC_NAME --container bootstrap -- \
+  hatchet-admin token create --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52 --name my-worker --expiresIn 8760h
+```
+
+Tokens expire after 90 days unless you set a longer `--expiresIn` (or a longer expiry in the dashboard).
+
+### Team Members and the Admin Password
+
+Signup is off. To add a member, create their account with a temporary password, then invite them from Settings, Members. They log in, accept the invite, and change their password under account settings.
+
+```bash
+cpln workload exec WORKLOAD_NAME --gvc GVC_NAME --container bootstrap -- \
+  bash -c 'ADMIN_EMAIL=member@example.com ADMIN_PASSWORD=Temp0rary-Passw0rd hatchet-admin seed'
+```
+
+The admin secret is read on first start only. To reset any user's password (this also signs out every session of that user):
+
+```bash
+cpln workload exec WORKLOAD_NAME --gvc GVC_NAME --container bootstrap -- \
+  bash -c "printf '%s' 'NEW_PASSWORD' | hatchet-admin user set-password --email admin@example.com --password-stdin"
+```
+
+## Operations
+
+### Webhooks
+
+Hatchet can start workflows from incoming HTTP calls. Create a webhook in the dashboard and authenticate calls to its receive endpoint with an API key. The event key expression must be a double-quoted CEL string, for example `"order:created"`. The endpoint is served by the dashboard workload, so the webhook sender must be able to reach `RELEASE_NAME-hatchet` (public by default).
+
+### Rate Limits
+
+Rate limits are declared in your worker code with the Hatchet SDK and enforced by the engine across all workers, which makes them suitable for calls to third-party APIs. See the Hatchet documentation under [External References](#external-references) for the SDK syntax.
+
+### Upgrading Hatchet
+
+Change `images.tag` to a newer Hatchet version with `cpln helm upgrade`, and keep every other value in your values file because `cpln helm upgrade` does not reuse earlier values. Never set an older tag on an existing install: database migrations are one-way.
+
+### Backing Up
+
+Database backups are configured under `postgresHA.backup` (or `postgres.backup`) and run as described on the [postgres-highly-available](/template-catalog/templates/postgres-highly-available) and [postgres](/template-catalog/templates/postgres) pages. Back up the keys secret separately: without it, restored data cannot be decrypted.
+
+### Scaling and Availability
+
+`engine.replicas: 2` keeps tasks dispatching while a replica restarts, and the default database is a 3-replica Patroni cluster behind a leader endpoint. The PostgreSQL connection budget caps the engine at 3 replicas with one dashboard replica, or 2 with two dashboard replicas; the chart refuses other combinations.
+
+### Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="The deployment never becomes ready and logs are empty">
+    A prerequisite secret does not exist. Read `status.versions[].message` with `cpln workload get-deployments RELEASE_NAME-hatchet-engine --gvc GVC_NAME -o yaml`, create the named secret, then wait up to 10 minutes or run `cpln workload force-redeployment WORKLOAD_NAME --gvc GVC_NAME`.
+  </Accordion>
+  <Accordion title="The bootstrap container stops with FATAL:">
+    The admin or keys secret is malformed. Read the line with `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-hatchet-engine"} |= "FATAL"' --limit 50 --since 10m`, correct the secret, then force a redeployment of the engine.
+  </Accordion>
+  <Accordion title="Workers cannot connect after changing public access">
+    Tokens embed the engine address they were created with. Create a new token after changing `engine.publicAccess.enabled`, or set `HATCHET_CLIENT_HOST_PORT` on the worker.
+  </Accordion>
+  <Accordion title="The engine log shows error in listener unexpected EOF">
+    The database proxy closes idle LISTEN connections periodically and the engine reconnects on its own. No action is needed.
+  </Accordion>
+  <Accordion title="Signing up returns user signups are disabled">
+    Signup is off by design. Create the account as described in [Team Members and the Admin Password](#team-members-and-the-admin-password).
+  </Accordion>
+</AccordionGroup>
+
+## Important Notes
+
+- The keys secret is permanent. Changing or losing it invalidates every API token and every value Hatchet has encrypted.
+- Narrow `engine.publicAccess.allowedCIDRs` to your workers' egress IPs where you can; every call still needs a valid API token.
+- Use a single-location GVC: the bundled database runs in one location.
+- Uninstalling deletes the database volumes, and with them every run, event, and account.
+- Never turn `postgresHA.multiZone` or `postgresHA.etcd.multiZone` off once it has been on. The HA database's volumes stay in the zone they were created in, so a replica whose volume is in another zone cannot be scheduled and the rollout stops. Turning one on later is safe; keep the setting in your values file on every upgrade. To recover, upgrade with it on, then force a redeployment of the affected workload.
+
+## External References
+
+<CardGroup cols={2}>
+  <Card title="Hatchet Documentation" icon="book" href="https://docs.hatchet.run/">
+    Concepts, SDK guides, and the full feature reference
+  </Card>
+  <Card title="Self-Hosting Configuration" icon="gear" href="https://docs.hatchet.run/self-hosting/configuration-options">
+    Server environment variables and options
+  </Card>
+  <Card title="Worker Configuration" icon="server" href="https://docs.hatchet.run/self-hosting/worker-configuration-options">
+    Connecting workers to a self-hosted engine
+  </Card>
+  <Card title="Hatchet on GitHub" icon="github" href="https://github.com/hatchet-dev/hatchet">
+    Source code and releases
+  </Card>
+</CardGroup>
