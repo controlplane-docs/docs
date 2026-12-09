@@ -78,7 +78,7 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.3.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=CREDENTIALS_SECRET_NAME
 ```
 
@@ -216,6 +216,16 @@ volumeset:
 ```
 
 Each member has its own volume of this size. The cluster caps the WAL retained for a member that is offline at a quarter of `volumeset.capacity`, so a member that stays down does not fill the leader's disk; a member that exceeds the cap is re-cloned from the leader when it returns.
+
+### Adopt an Existing Volume Set
+
+```yaml
+adopt:
+  volumeset: "" # name of an existing ext4/xfs volume set in this GVC; "" creates a new volume set
+  dataDirectory: "" # data directory on that volume, relative to its root (e.g. pgdata); "" = the root itself
+```
+
+Set `adopt.volumeset` to turn an existing single PostgreSQL workload's data into this cluster without copying it. Leave it empty for a new, empty cluster. The steps are in [Adopting an Existing Database](#adopting-an-existing-database).
 
 ### Internal Access
 
@@ -672,7 +682,7 @@ A WAL-G restore creates a new cluster from the backups: you install a second rel
 
    ```bash
    cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
-     --version 3.0.0 --gvc GVC_NAME -f restore-values.yaml
+     --version 3.3.0 --gvc GVC_NAME -f restore-values.yaml
    ```
 
    The first member restores and promotes, on the PostgreSQL major the backup was taken on; the others copy it from that member. The restore setting is used only when the cluster is created, so later upgrades of the new release ignore it.
@@ -686,6 +696,60 @@ A WAL-G restore creates a new cluster from the backups: you install a second rel
 4. Check the data, point applications at `NEW_RELEASE-postgres-ha-proxy.GVC_NAME.cpln.local`, and uninstall the old release when you no longer need it.
 
 Transactions committed after `targetTime`, or not yet archived when the restore ran (WAL is archived at least every 60 seconds), are not in the restored cluster. Logical replication slots are not restored.
+
+### Adopting an Existing Database
+
+A single PostgreSQL workload whose data is on a volume set (`ext4` or `xfs`) in the same GVC can become this cluster without copying the data. `adopt.volumeset` mounts that volume set instead of creating one. Replica 0 gets volume 0, which holds the existing data, and becomes the leader on it; the other replicas get new volumes and copy the data from it while it serves. The cluster runs the PostgreSQL major the data was written with (14 to 18).
+
+<Steps>
+  <Step title="Snapshot the volume set">
+    Take a snapshot of the existing volume set so you can go back.
+  </Step>
+  <Step title="Create the credentials secret">
+    Create the credentials secret described in [Prerequisites](#prerequisites) with the superuser you want the cluster to use. If that role already exists in the database, its password is set to the secret's. A replication role named `repl` is created, or has its password set, with the same password.
+  </Step>
+  <Step title="Delete the old workload and keep its volume set">
+    Stop and delete the existing workload, because a volume set is attached to one workload at a time. If the volume set belongs to a Helm release, keep it out of the uninstall first, or uninstalling that release deletes it with the data.
+  </Step>
+  <Step title="Install with the adopt values">
+    Put the adopt values in `adopt-values.yaml`:
+
+    ```yaml
+    adopt:
+      volumeset: EXISTING_VOLUMESET
+      dataDirectory: pgdata # the data directory on the volume, relative to its root ("" = the root)
+    volumeset:
+      capacity: 500 # the adopted volume set's size in GiB; it sizes WAL retention
+    ```
+
+    Install into the same GVC:
+
+    ```bash
+    cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
+      --version 3.3.0 --gvc GVC_NAME \
+      --set config.credentialsSecretName=CREDENTIALS_SECRET_NAME -f adopt-values.yaml
+    ```
+
+    Until the platform has released the volume set from the deleted workload, the deployment reports `storage resources awaiting cleanup under a different bindingId`; it then continues on its own.
+  </Step>
+  <Step title="Check the members">
+    Wait for one leader and two streaming replicas:
+
+    ```bash
+    cpln workload exec RELEASE_NAME-postgres-ha --gvc GVC_NAME --container patroni-postgres -- patronictl -c /tmp/patroni_config.yml list
+    ```
+  </Step>
+  <Step title="Point applications at the proxy">
+    Connect applications to `RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local`.
+  </Step>
+</Steps>
+
+- The new volumes take the adopted volume set's initial capacity, so it must hold the whole data directory; turn on its autoscaling or raise it first. The chart does not change the adopted volume set: its capacity, autoscaling and snapshots stay as they are, and uninstalling the release leaves it.
+- The cluster replaces the database's `pg_hba.conf` with its own rules (password login from the GVC, replication for `repl`). Settings in the database's `postgresql.conf` stay in effect unless the cluster sets them.
+- Each new replica copies the whole data directory. Until they finish, the leader has no failover target. A member counts as ready while it copies, so the platform does not restart it part-way through a long copy.
+- Settings the old workload passed as command-line flags (`-c name=value`) are not stored with the data and do not carry over. Set them with `ALTER SYSTEM SET` before you stop the old workload.
+- Adoption happens once, when the cluster is created. Replica 0 never initializes an empty database in this mode: if it finds no data, it stops with an error naming the path it checked.
+- An upgrade cannot change `adopt.volumeset`, and adoption cannot be combined with a WAL-G restore.
 
 ### Rotating the Password
 
@@ -931,6 +995,7 @@ PostgreSQL cannot change major version in place inside a running Patroni cluster
 - **A restore creates a new release**, for both modes: see [Restoring a Backup](#restoring-a-backup).
 - **`walLevel` sets `wal_level` only when the cluster is created** — on an existing release follow [WAL Level and Logical Replication](#wal-level-and-logical-replication).
 - **An existing cluster stays on the PostgreSQL major it was created with**; moving to 18 is a copy into a new release, see [Upgrading an Existing Cluster to PostgreSQL 18](#upgrading-an-existing-cluster-to-postgresql-18).
+- **An adopted volume set is never deleted by the chart** and its settings stay yours; see [Adopting an Existing Database](#adopting-an-existing-database).
 - **`cpln helm uninstall` deletes both volume sets** and the data with them. Your credentials secrets are yours and are left alone.
 - **Upgrading from 2.4.x is a breaking change** — the removed keys stop the upgrade rather than resetting a password. See [Upgrading From 2.4.x](#upgrading-from-2-4-x).
 
