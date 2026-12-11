@@ -1,7 +1,7 @@
 ---
 title: CPLN Task Runner
 icon: /template-catalog/templates/icons/cpln-task-runner.png
-description: CPLN Task Runner is a self-hosted HTTP task queue and scheduler like Google Cloud Tasks. Deploys an API, autoscaling workers and a bundled Redis Sentinel cluster into an existing GVC. An admin API key secret and Redis and Sentinel password secrets must exist before install.
+description: CPLN Task Runner is a self-hosted HTTP task queue like Google Cloud Tasks. Deploys a private API, autoscaling workers and Redis Sentinel into an existing GVC, with an optional key-protected public gateway. Admin key and Redis password secrets must exist first.
 keywords: ['job runner', 'cloud tasks alternative', 'sidekiq alternative', 'celery alternative', 'background worker', 'delayed job', 'work queue', 'job processor', 'webhook delivery', 'priority queue', 'prerequisite secret', 'admin api key', 'redis sentinel', 'ssrf']
 ---
 
@@ -14,14 +14,15 @@ This template deploys into an **existing GVC** that you already have. It does no
 </Note>
 
 <Warning>
-**`/v1/enqueue` has no authentication, which is why `api.public.enabled` defaults to `false`.** An unknown `client_id` is accepted and auto-registered rather than rejected, so a client ID is not a credential. With public access on, anyone who finds the endpoint can make a worker send outbound HTTP requests with a method, headers and body of their choosing. See [Public Access and the Open Queue](#public-access-and-the-open-queue).
+**The API itself authenticates nothing on `/v1/enqueue`, so it is never public.** An unknown `client_id` is accepted and auto-registered, so a client ID is not a credential. With `api.public.enabled: true` the template adds a gateway workload on the public endpoint that requires an enqueue key you create first; callers inside the GVC reach the API directly with no key. See [Public Access and the Enqueue Key](#public-access-and-the-enqueue-key).
 </Warning>
 
 ### What Gets Created
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-task-runner-api` | HTTP API on port 8080 for enqueuing tasks and the `/admin/*` endpoints (serverless, autoscales 1 to 3) | `api.enabled: true` (default) |
+| Workload | `RELEASE_NAME-task-runner-api` | HTTP API on port 8080 for enqueuing tasks and the `/admin/*` endpoints; always private, reachable from the same GVC (serverless, autoscales 1 to 3) | `api.enabled: true` (default) |
+| Workload | `RELEASE_NAME-task-runner-gateway` | nginx on the public HTTPS endpoint; requires `Authorization: Bearer <enqueue key>` on every path except `/admin/*`, then proxies to the API (serverless) | `api.public.enabled: true` |
 | Workload | `RELEASE_NAME-task-runner-worker` | Delivers queued tasks to their target URLs; health port 8082 (serverless, autoscales 1 to 5) | `worker.enabled: true` (default) |
 | Workload | `RELEASE_NAME-redis` | Redis task store (stateful, 3 replicas) | — |
 | Workload | `RELEASE_NAME-sentinel` | Redis Sentinel on port 26379, tracks the Redis primary (stateful, 3 replicas) | — |
@@ -30,13 +31,14 @@ This template deploys into an **existing GVC** that you already have. It does no
 | Secret | `RELEASE_NAME-redis-config`, `RELEASE_NAME-sentinel-config` | Redis and Sentinel configuration | — |
 | Identity | `RELEASE_NAME-task-runner-identity` | Identity used by the API and worker workloads | — |
 | Policy | `RELEASE_NAME-task-runner-policy` | Grants that identity `reveal` on your Redis and Sentinel credentials secrets and on your admin key secret, nothing else | — |
+| Identity and policy | `RELEASE_NAME-task-runner-gateway-identity` and `RELEASE_NAME-task-runner-gateway-policy` | Grant the gateway `reveal` on your enqueue key secret only | `api.public.enabled: true` |
 | Identity and policy | `RELEASE_NAME-redis-identity`, `RELEASE_NAME-sentinel-identity` and matching `-policy` | Grant Redis and Sentinel `reveal` on their own configuration and password secrets | — |
 
 The policies grant only the `reveal` permission on secrets. The template's identities have no cloud access and no permission on any other Control Plane resource.
 
 ## Prerequisites
 
-**Three secrets must exist before you install: the Redis password, the Sentinel password and the admin API key.** Secrets are org-level, so no GVC flag is involved.
+**Three secrets must exist before you install: the Redis password, the Sentinel password and the admin API key; with public access a fourth, the enqueue key.** Secrets are org-level, so no GVC flag is involved.
 
 <Steps>
   <Step title="Create the Redis and Sentinel credentials secrets">
@@ -57,6 +59,15 @@ The policies grant only the `reveal` permission on secrets. The template's ident
     ```
 
     Use `printf`, not `echo`. A trailing newline from `echo` becomes part of the key and then has to be sent in every admin request. Set `api.admin.apiKeySecretName` to this name.
+  </Step>
+  <Step title="Optional - create the enqueue key secret for public access">
+    Only with `api.public.enabled: true`. Public callers send this key as `Authorization: Bearer <key>`. It is an opaque secret with encoding `plain`, created the same way:
+
+    ```bash
+    printf '%s' "$(openssl rand -hex 32)" | cpln secret create-opaque --name ENQUEUE_KEY_SECRET_NAME --encoding plain -f -
+    ```
+
+    Set `api.public.enqueueKeySecretName` to this name. The chart refuses to render with public access on and no key secret.
   </Step>
   <Step title="Read the key back later">
     Pass `-o yaml`. A bare `cpln secret reveal` prints only a summary table, not the payload:
@@ -84,11 +95,11 @@ Use `get-deployments`. Plain `cpln workload get` has no `versions` key. Run the 
 
 ## Installation
 
-Create the three secrets first, then install with the admin key secret's name. If you named the credentials secrets differently from the defaults, also set `redis.redis.auth.fromSecret.name` and `redis.sentinel.auth.fromSecret.name`:
+Create the three secrets first, then install with the admin key secret's name. For public access also create the enqueue key secret and add `--set api.public.enabled=true --set api.public.enqueueKeySecretName=ENQUEUE_KEY_SECRET_NAME`. If you named the credentials secrets differently from the defaults, also set `redis.redis.auth.fromSecret.name` and `redis.sentinel.auth.fromSecret.name`:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/cpln-task-runner \
-  --version 1.4.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set api.admin.apiKeySecretName=SECRET_NAME
 ```
 
@@ -136,7 +147,13 @@ api:
     max: 3
   port: 8080
   public:
-    enabled: false           # DEFAULT. /v1/enqueue has no authentication; read Public Access and the Open Queue first
+    enabled: false           # true adds the public gateway, which requires the enqueue key
+    enqueueKeySecretName: "" # REQUIRED when enabled, e.g. my-cpln-task-runner-enqueue-key
+    gateway:
+      image: nginx:1.30.8-alpine
+      resources:
+        cpu: 100m
+        memory: 128Mi
     pathPrefix: ""           # not used for routing by this chart version
   admin:
     apiKeySecretName: my-cpln-task-runner-admin-key   # REQUIRED: opaque secret whose payload is the X-Admin-Key value; "" is rejected while public.enabled is true
@@ -150,7 +167,7 @@ api:
     retryIntervalSec: 2      # seconds between those attempts
 ```
 
-Setting `api.admin.apiKeySecretName` to `""` turns admin authentication off entirely. The chart permits that only while `api.public.enabled` is `false`.
+With `api.public.enabled: true`, `api.public.enqueueKeySecretName` names the prerequisite secret holding the enqueue key (see [Public Access and the Enqueue Key](#public-access-and-the-enqueue-key)). Setting `api.admin.apiKeySecretName` to `""` turns admin authentication off entirely. The chart permits that only while `api.public.enabled` is `false`.
 
 ### Worker Workload
 
@@ -210,16 +227,19 @@ The admin API key is never in these secrets. It is always its own opaque secret,
 | What | Address | Notes |
 |---|---|---|
 | API (internal, default) | `RELEASE_NAME-task-runner-api.GVC_NAME.cpln.local:8080` | Reachable from workloads in the same GVC. No credential for `/v1/*`; `X-Admin-Key` for `/admin/*` |
-| API (public, opt-in) | the workload's canonical endpoint | Only with `api.public.enabled: true`. Read it from `status.canonicalEndpoint` |
+| Public endpoint (opt-in) | the gateway's canonical endpoint | Only with `api.public.enabled: true`. Read it from `status.canonicalEndpoint` of `RELEASE_NAME-task-runner-gateway`. `Authorization: Bearer <enqueue key>` on every path except `/admin/*`; `X-Admin-Key` for `/admin/*` |
 | Redis Sentinel | `RELEASE_NAME-sentinel.GVC_NAME.cpln.local:26379` | Master name `mymaster`; used by the API and worker. Password is `password` in your Sentinel credentials secret |
 | Admin key | your opaque secret | `cpln secret reveal SECRET_NAME -o yaml` |
+| Enqueue key | your opaque secret | Only with public access: `cpln secret reveal ENQUEUE_KEY_SECRET_NAME -o yaml` |
 | Redis and Sentinel passwords | your two credentials secrets | `cpln secret reveal my-cpln-task-runner-redis-credentials -o yaml` (and the same for the Sentinel secret) |
 
 Read the public endpoint, when enabled:
 
 ```bash
-cpln workload get RELEASE_NAME-task-runner-api --gvc GVC_NAME -o yaml
+cpln workload get RELEASE_NAME-task-runner-gateway --gvc GVC_NAME -o yaml
 ```
+
+The endpoint can answer `503` briefly after install while it settles.
 
 To reach the private API from your machine, open a tunnel and check readiness. This uses the same `/health/ready` path as the workload readiness probe:
 
@@ -254,11 +274,20 @@ curl -X POST http://127.0.0.1:8080/v1/enqueue \
   }'
 ```
 
-This request carries no credential, and none exists.
+This request carries no credential: the private API checks none. Through the public gateway, send the enqueue key and use the gateway's endpoint instead:
+
+```bash
+curl -X POST GATEWAY_ENDPOINT/v1/enqueue \
+  -H "Authorization: Bearer YOUR-ENQUEUE-KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"client_id": "my-service", "queue": "default", "task": {"url": "https://api.example.com/webhook", "method": "POST"}}'
+```
+
+`GATEWAY_ENDPOINT` is the gateway's `status.canonicalEndpoint`, a full `https://` URL. Without the key, or with a wrong one, the gateway answers `401`. The API refuses enqueue bodies over 1 MB.
 
 ### Admin Endpoints
 
-Every `/admin/*` request needs the `X-Admin-Key` header, whose value is the payload of your `api.admin.apiKeySecretName` secret:
+Every `/admin/*` request needs the `X-Admin-Key` header, whose value is the payload of your `api.admin.apiKeySecretName` secret. Through the public gateway `/admin/*` needs no enqueue key (the API checks the admin key itself), and the gateway accepts admin bodies up to 1 MiB (10 MiB elsewhere):
 
 ```bash
 # List clients
@@ -307,7 +336,7 @@ A restore procedure for this template has not been verified. Do not rely on the 
 
 ### Rotating the Admin Key
 
-Apply the whole secret with a new payload, confirm it, then force a redeployment of the API. A running replica keeps the old key until it is redeployed:
+Apply the whole secret with a new payload, confirm it, then force a redeployment of the API. A running replica keeps the old key until it is redeployed. To rotate the enqueue key the same way, redeploy `RELEASE_NAME-task-runner-gateway` instead:
 
 ```bash
 cat > rotate.yaml <<'EOF'
@@ -403,7 +432,7 @@ An upgrade that still carries `api.env.adminApiKey` or `redis.admin.fromSecret`,
     Remove `api.env.adminApiKey` and `redis.admin.fromSecret`, and set `api.admin.apiKeySecretName` instead.
   </Step>
   <Step title="Decide about public access">
-    `api.public.enabled` now defaults to `false`. Read [Public Access and the Open Queue](#public-access-and-the-open-queue) before setting it back to `true`.
+    `api.public.enabled` now defaults to `false`. Read [Public Access and the Enqueue Key](#public-access-and-the-enqueue-key) before setting it back to `true`.
   </Step>
   <Step title="Upgrade">
     ```bash
@@ -444,7 +473,7 @@ Then follow [Upgrading From 1.3.0](#upgrading-from-1-3-0): the Redis and Sentine
   <Step title="Upgrade">
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/cpln-task-runner \
-      --version 1.4.0 --gvc GVC_NAME \
+      --version 2.0.0 --gvc GVC_NAME \
       --set api.admin.apiKeySecretName=SECRET_NAME
     ```
   </Step>
@@ -452,16 +481,40 @@ Then follow [Upgrading From 1.3.0](#upgrading-from-1-3-0): the Redis and Sentine
 
 **With `createSecret: false`** and a secret of your own, keep it: remove the same four keys, keep both `fromSecret.name` values pointing at your secret, and set both `passwordKey` values to its key names explicitly (`redis-password` and `redis-sentinel-password` if you kept the 1.3.0 defaults; 1.4.0 defaults both to `password`). Nothing is deleted.
 
-### Public Access and the Open Queue
+### Upgrading From 1.4.0
 
-`api.public.enabled` is `false` by default. Turning it on exposes the following:
+1.5.0 moves the bundled Redis from template version 3.4.2 to 3.9.2. Keep the same values file and secrets; nothing else changes for the API or the worker.
 
-- **`/v1/enqueue` requires no credential.** There is no header, token or signature to supply.
-- **An unknown `client_id` is auto-registered, not rejected.** A client ID is therefore not a secret and not a control.
-- **The API becomes a request relay.** Anyone reaching it can make a worker send outbound HTTP with the method, headers and body they choose. `worker.env.allowPrivateUrls: false` keeps those requests off internal addresses.
-- **`/metrics` is unauthenticated** and its labels list every `client_id`.
+- Redis and Sentinel move from `redis:7.4` to `redis:8`. Redis 8 reads the 7.4 data directly, but the move is one-way: once a node writes under Redis 8, a 7.4 image cannot load its data. Snapshot the Redis volume set first if you want a rollback path, or pin `redis.redis.image` and `redis.sentinel.image` to `redis:7.4`.
+- If your values file sets `cpu` or `memory` under `redis.redis.resources` or `redis.sentinel.resources`, rename them to `maxCpu` and `maxMemory`; the upgrade is refused at render until you do.
+- The Redis backup identity, if you turned on `redis.backup` with AWS, no longer carries the `cpln-connector` policy, only your bucket-scoped one.
 
-No setting closes this, because the application has no client authentication. If you need submissions from outside the GVC, put an authenticating proxy of your own in front of the API and leave `api.public.enabled` at `false`. Access changes can take several minutes to take effect, so re-test over that window.
+The upgrade restarts Redis and Sentinel one node at a time; Sentinel fails over once, so the API and the worker see a few seconds of reconnects.
+
+### Upgrading From 1.5.0
+
+**Private installs (the default):** nothing changes. Keep the same values; the API, worker and Redis render exactly as in 1.5.0.
+
+**Public installs (`api.public.enabled: true`):** in 1.5.0 the API itself was on the public endpoint, where `/v1/enqueue` accepted anyone. 2.0.0 keeps the API private and puts a gateway on the public endpoint instead, so:
+
+1. Create the enqueue key secret (see [Prerequisites](#prerequisites)) **before** upgrading, and set `api.public.enqueueKeySecretName` to its name. The chart refuses to render with public access on and no key secret.
+2. Every public request except `/admin/*` must send `Authorization: Bearer <enqueue key>`; without it, or with a wrong key, the gateway answers `401`. `/admin/*` keeps working with `X-Admin-Key` alone.
+3. The public endpoint moves to the new `RELEASE_NAME-task-runner-gateway` workload, and the API's old public URL stops accepting requests. Read the new one with `cpln workload get RELEASE_NAME-task-runner-gateway --gvc GVC_NAME -o yaml` and give it, with the key, to your public callers.
+
+Callers inside the GVC are unaffected: `RELEASE_NAME-task-runner-api.GVC_NAME.cpln.local:8080` still takes tasks with no key. If the gateway is not ready about five minutes after the upgrade, run `cpln workload force-redeployment RELEASE_NAME-task-runner-gateway --gvc GVC_NAME`: permission to read a newly added secret can take that long to reach a new workload.
+
+### Public Access and the Enqueue Key
+
+The API is never public. It authenticates nothing on `/v1/enqueue`, an unknown `client_id` is auto-registered rather than rejected, and `/metrics` is unauthenticated, so anything that reaches port 8080 can make a worker send outbound HTTP with a method, headers and body of its choosing. Workloads in the same GVC reach it on port 8080 with no key.
+
+`api.public.enabled: true` adds the gateway workload instead:
+
+- **The gateway requires `Authorization: Bearer <enqueue key>`** on every path except `/admin/*`, where the API's own `X-Admin-Key` check applies. The key is the payload of the secret named by `api.public.enqueueKeySecretName`; the gateway's identity can reveal that secret only.
+- **Everyone who holds the key shares one identity.** Per-client keys are not supported.
+- **Request size limits:** the gateway accepts bodies up to 10 MiB (1 MiB on `/admin/*`), and the API refuses enqueue bodies over 1 MB.
+- **`worker.env.allowPrivateUrls: false`** keeps delivered tasks off internal addresses whoever enqueued them.
+
+Access changes can take several minutes to take effect, so re-test over that window.
 
 ### Scaling and Availability
 
@@ -490,6 +543,11 @@ The API and worker are serverless workloads that autoscale on concurrent request
 
     **Fix:** follow [Upgrading From 1.3.0](#upgrading-from-1-3-0).
   </Accordion>
+  <Accordion title="Public requests return 401">
+    **Cause:** the `Authorization: Bearer <enqueue key>` header is missing, uses another scheme such as Basic, or does not match the payload of the `api.public.enqueueKeySecretName` secret, for example after a rotation without a redeployment of the gateway.
+
+    **Fix:** read the key with `cpln secret reveal ENQUEUE_KEY_SECRET_NAME -o yaml` and send it as a Bearer token; after rotating it run `cpln workload force-redeployment RELEASE_NAME-task-runner-gateway --gvc GVC_NAME`.
+  </Accordion>
   <Accordion title="Admin requests are rejected">
     **Cause:** the `X-Admin-Key` header is missing or does not match the secret payload, for example because the key was created with `echo` and carries a trailing newline, or the secret was rotated without a redeployment.
 
@@ -505,7 +563,8 @@ The API and worker are serverless workloads that autoscale on concurrent request
 ## Important Notes
 
 - **Create the admin key secret and the Redis and Sentinel credentials secrets before installing.** A missing secret wedges the workloads that read it with no log output; the reason is in `status.versions[].message` from `cpln workload get-deployments`.
-- **Leave `api.public.enabled` at `false` unless an authenticating proxy fronts the API.** `/v1/enqueue` is unauthenticated and auto-registers unknown client IDs.
+- **Public access goes through the gateway and needs the enqueue key.** The API itself is never public; in-GVC callers on port 8080 need no key. Rotate the enqueue key by redeploying `RELEASE_NAME-task-runner-gateway`.
+- **The public URL is the gateway's, not the API's.** After upgrading from 1.5.0 the API's old public URL stops accepting requests.
 - **Never change the Redis or Sentinel password by editing the secrets alone.** Sentinel keeps the passwords it first started with on its volume, so that locks the API and worker out. Follow [Rotating the Redis and Sentinel Passwords](#rotating-the-redis-and-sentinel-passwords).
 - **Force a redeployment after rotating the admin key.** A running replica keeps the old key.
 
