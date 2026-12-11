@@ -45,7 +45,7 @@ In HA mode with `postgresHA.backup.mode: wal-g`, no backup cron workload is crea
 
 <Steps>
   <Step title="Create the root credentials secret">
-    A [dictionary secret](/guides/create-secret/dictionary) holding `CLIENT_ID` and `CLIENT_SECRET`. These become the realm's root principal at bootstrap, and they are what Trino, Spark and any other Iceberg REST client authenticate with. **Neither value may contain a comma.**
+    A [dictionary secret](/guides/create-secret/dictionary) holding `CLIENT_ID` and `CLIENT_SECRET`. These become the realm's root principal at bootstrap, and they are what Trino, Spark and any other Iceberg REST client authenticate with.
 
     ```bash
     cpln secret create-dictionary --name ROOT_CREDENTIALS_SECRET_NAME \
@@ -103,7 +103,7 @@ Install with your three secret names:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 2.2.0 --gvc GVC_NAME \
   --set rootCredentials.secretName=ROOT_CREDENTIALS_SECRET_NAME \
   --set tokenSigningKey.secretName=SIGNING_KEY_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
@@ -191,7 +191,7 @@ tokenSigningKey:
 - `tokenSigningKey.secretName` — The prerequisite opaque secret whose payload is the shared token signing key. Required.
 
 <Warning>
-**Root credentials are write-once.** They are applied when the realm is first bootstrapped, and changing the secret afterwards has no effect on the existing realm. To rotate, create a new principal through the Polaris management API. Rotating the **signing key** does take effect once the server is redeployed, and it invalidates every outstanding token, so clients must request a new one.
+**Root credentials are write-once.** They are applied when the realm is first bootstrapped, and changing the secret afterwards has no effect on the existing realm. To rotate the root secret, use the `reset` call in [Upgrading from 2.1.0 or earlier](#upgrading-from-2-1-0-or-earlier), then save the new value in the secret. Rotating the **signing key** does take effect once the server is redeployed, and it invalidates every outstanding token, so clients must request a new one.
 </Warning>
 
 ### Object Storage
@@ -724,7 +724,7 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --s
 **Stay on PostgreSQL 18:** upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris --version 2.2.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side.** Every catalog, namespace, table pointer, principal, grant and the realm itself live in one schema of the metastore database (`polaris_schema`, owned by the credentials secret's `username`), so a dump of that database carries the whole catalog; the Iceberg data stays where it is in your bucket. Polaris gets a new endpoint, so query engines are repointed at the end, and catalog writes pause during the copy:
@@ -758,6 +758,28 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris 
 
 5. Get a token from `http://NEW_RELEASE-polaris.GVC_NAME.cpln.local:8181` (see [Connecting](#connecting)) with the client credentials your engines already use, and list your catalogs (`GET /api/management/v1/catalogs`). Principals created through the management API came across with the copy and keep their credentials.
 6. Point your query engines at the new release (the `iceberg.rest-catalog.uri` of the `trino` template, or your public endpoint), then uninstall the old release (this deletes its volumes).
+
+### Upgrading from 2.0.0 or earlier
+
+The upgrade turns on daily snapshots of the database volumes (and, in highly available mode, its etcd volumes), kept 7 days. Earlier versions never scheduled any. Set `postgres.volumeset.snapshots.schedule: ""`, `postgresHA.volumeset.snapshots.schedule: ""` and `postgresHA.etcd.volumeset.snapshots.schedule: ""` to keep them off.
+
+### Upgrading from 2.1.0 or earlier
+
+Nothing to change in your values: the bootstrap workload re-runs, finds the realm already bootstrapped, and changes nothing. It now hands the root credentials to the admin tool in a private file instead of on its command line, so they no longer reach the logs. Versions 2.1.0 and earlier logged the root client secret on every bootstrap start, so anyone who can read this GVC's logs may have it. Once the upgrade is ready, rotate it:
+
+```bash
+POLARIS_URL=https://YOUR_POLARIS_ENDPOINT   # or http://localhost:8181 through cpln port-forward
+TOKEN=$(curl -s "$POLARIS_URL/api/catalog/v1/oauth/tokens" --user "CLIENT_ID:CLIENT_SECRET" \
+  -d grant_type=client_credentials -d scope=PRINCIPAL_ROLE:ALL | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+
+# Replaces the root principal's secret; the old one stops working at once. The response holds the new clientSecret.
+curl -s -X POST "$POLARIS_URL/api/management/v1/principals/root/reset" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+```
+
+The path names the principal, which is always `root` whatever your `CLIENT_ID` is; the reset keeps the client ID and replaces only the secret. Put the new `clientSecret` in the `CLIENT_SECRET` key of your root credentials secret (`cpln secret edit my-polaris-root-credentials`), and run `cpln workload force-redeployment` on every workload that reads it, such as your Trino coordinator and workers. The bootstrap workload does not need it: bootstrap never changes an existing realm.
+
+Client secrets may now contain commas.
 
 ### Rotating the Metastore Password
 
@@ -818,13 +840,6 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 
     **Fix:** Read `status.versions[].message` with `cpln workload get-deployments RELEASE_NAME-polaris --gvc GVC_NAME -o yaml`, create the secret it names as shown in [Prerequisites](#prerequisites), then wait several minutes or force a redeployment.
   </Accordion>
-  <Accordion title="Bootstrap logs that CLIENT_ID or CLIENT_SECRET may not contain a comma">
-    **Symptom:** `RELEASE_NAME-polaris-bootstrap` restarts repeatedly, logging `FATAL: neither CLIENT_ID nor CLIENT_SECRET may contain a comma`.
-
-    **Cause:** The admin tool takes the realm, client ID and client secret as one comma-separated argument.
-
-    **Fix:** Recreate the root credentials secret without commas, for example with `openssl rand -hex 24` as in [Prerequisites](#prerequisites), then force a redeployment of `RELEASE_NAME-polaris-bootstrap`.
-  </Accordion>
   <Accordion title="Install fails with enable exactly one metastore">
     **Symptom:** Render fails with `polaris: enable exactly one metastore`.
 
@@ -869,7 +884,7 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 - **Create all three prerequisite secrets before installing**, or the workloads wedge silently waiting on a secret that does not exist; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-polaris --gvc GVC_NAME -o yaml` names it.
 - **Editing the metastore credentials secret does not change the database password** — run `ALTER ROLE` first, then force-redeploy Polaris; in HA mode move the leader first ([Rotating the Metastore Password](#rotating-the-metastore-password)).
 - **`realm` is permanent.** Renaming it hides every existing catalog behind a new, empty realm.
-- **Root credentials are write-once.** Rotate by creating a new principal through the management API.
+- **Root credentials are write-once.** Changing the secret does not change the root principal; rotate with the `reset` call in [Upgrading from 2.1.0 or earlier](#upgrading-from-2-1-0-or-earlier), then save the new value in the secret.
 - **Rotating the token signing key invalidates every outstanding token.** Clients must request a new one.
 - **No credential vending.** Polaris and each query engine hold their own object-storage credentials; keep `iceberg.rest-catalog.vended-credentials-enabled=false` in Trino.
 - **Polaris does not migrate its own database schema.** Treat a future Polaris version change as an explicit schema step, not something startup handles.
