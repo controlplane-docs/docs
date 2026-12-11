@@ -116,7 +116,7 @@ Once the three secrets exist, install the template into the GVC with the require
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/grafana-multi-location \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.0.0 --gvc GVC_NAME \
   --set admin.passwordSecretName=ADMIN_PASSWORD_SECRET_NAME \
   --set admin.secretKeySecretName=SECRET_KEY_SECRET_NAME \
   --set postgresML.postgres.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
@@ -332,6 +332,9 @@ postgresML:
   postgres:
     credentialsSecretName: my-grafana-db-credentials # REQUIRED prerequisite dictionary secret
 
+  # Who may connect to the database's leader-routing proxy, the one endpoint
+  # Grafana uses. The PostgreSQL members themselves admit only the database's own
+  # workloads, and etcd only the members; neither is configurable.
   internalAccess:
     type: same-gvc # options: same-gvc, same-org, workload-list
     workloads: []
@@ -357,6 +360,8 @@ postgresML:
 The `postgresML` block configures the bundled [`postgres-multi-location`](/template-catalog/templates/postgres-multi-location) cluster: one primary, asynchronous replicas in the other locations, an HAProxy leader-routing tier in each, and automatic promotion in a surviving location. Everything else the database tier can do — pooling, per-member addressing, emergency quorum recovery — is documented on that template's page, and its backup settings are covered under [Backing Up](#backing-up).
 
 `primaryLocation` is a **preference**: if that location is slow to start, another one bootstraps the cluster and the primary lands there. Grafana has **no read/write splitting**, so every query, including every dashboard load, goes to the single primary — set `primaryLocation` where most of your users are, because every other location pays one cross-region round trip per query.
+
+The PostgreSQL members and etcd accept connections only from the database's own workloads, so Grafana, and any client of yours, connects through `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:5432`; `postgresML.internalAccess` governs that proxy only. `postgresML.proxy.enabled: false` is refused at render, because it removes the only endpoint Grafana uses. The Patroni REST API on the members requires a login for every change (user `patroni`, password from the `password` key of the secret named by `postgresML.postgres.credentialsSecretName`); reads stay open to the database's own workloads. The commands are in [Managing the Cluster With patronictl](/template-catalog/templates/postgres-multi-location#managing-the-cluster-with-patronictl).
 
 Leave the etcd compaction settings alone: a consensus store that fills its backend goes read-only and takes the database's failover with it. See [Compaction and Backend Growth](/template-catalog/templates/etcd-multi-location#compaction-and-backend-growth) for the mechanism and accepted value formats.
 
@@ -424,7 +429,7 @@ The two are independent — setting one without the other is valid. Grafana read
 | Grafana UI / API (public) | `status.canonicalEndpoint` of `RELEASE_NAME-grafana` | `cpln workload get RELEASE_NAME-grafana --gvc GVC_NAME -o yaml`. Georouted: a client is served by its nearest location |
 | Grafana UI / API (internal) | `RELEASE_NAME-grafana.GVC_NAME.cpln.local:3000` | Served by an instance in the caller's own location |
 | Alert evaluator (internal) | `RELEASE_NAME-grafana-alerting.GVC_NAME.cpln.local:3000` | Dedicated-evaluator mode only; answers only to callers inside `alerting.location` |
-| App database | `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:5432` | Always the current primary, from any location |
+| App database | `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:5432` | Always the current primary, from any location. The members and etcd admit only the database's own workloads |
 | Alerting Sentinel (internal) | `replica-0.RELEASE_NAME-sentinel.LOCATION.GVC_NAME.cpln.local:26379` | Alerting HA only; master name `mymaster` |
 | Admin login | `admin.user` plus the password in the admin password secret | `cpln secret reveal ADMIN_PASSWORD_SECRET_NAME -o yaml` |
 | Health | `/api/health` on either Grafana address | Reports the Grafana version and the app-database status |
@@ -682,6 +687,17 @@ Every tier restarts, the database in every location included, so Grafana is unav
 
 Afterwards the GVC belongs to you, not the release: `cpln helm uninstall` leaves it in place, and you delete it with `cpln gvc delete OLD_GVC_NAME`. Details: [the keep-gvc script documentation](https://github.com/controlplane-com/templates/blob/main/scripts/README.md).
 
+### Upgrading From 2.x
+
+Version 3.0.0 moves the bundled app database to [postgres-multi-location](/template-catalog/templates/postgres-multi-location) 3.0.0, which locks down the database's internals. Upgrade in place with `cpln helm upgrade`, the same values file and the same secrets; there is nothing to add. Grafana itself is unaffected because it reaches the database only through the proxy.
+
+- **Clients that connect to a database member or to etcd directly stop working.** Only the database's own workloads can reach the PostgreSQL members (port `5432` and the Patroni REST API on `8008`), and only the members can reach etcd. Point such a client at `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:5432`. `postgresML.internalAccess` now governs the proxy only.
+- **Patroni REST changes need a login** (switchover, failover, restart, reinitialize, `PATCH /config`): user `patroni`, password from the `password` key of the secret named by `postgresML.postgres.credentialsSecretName`. Reads stay open.
+- **The database password is removed from the Patroni configuration in etcd.** Every member deletes the stored copy on its first start after the upgrade.
+- **The database image moves to `controlplanecorporation/patroni-postgres:0.8`** when upgrading from 2.0.0. If your values pin `postgresML.image` to 0.7 or earlier, the chart refuses to render: set it to `0.8` or remove it.
+- **Daily volume snapshots turn on** when upgrading from 2.0.0 for the database volumes, and for the Redis and Sentinel volumes when alerting HA is on: daily at 03:00 UTC, kept 7 days (`postgresML.volumeset.snapshots.*`, `redisML.redis.volumeset.snapshots.*`, `redisML.sentinel.volumeset.snapshots.*`). Upgrading from 2.1.0 or earlier also turns on daily snapshots of the etcd volumes (`postgresML.etcd.volumeset.snapshots.schedule`). Set a schedule to `""` to keep it off; a schedule more frequent than hourly is refused at render.
+- **The upgrade restarts every database member together**, which interrupts writes in every location and can lose the last writes acknowledged before it. Stop alert-rule and dashboard edits first.
+
 ### Alert Evaluation
 
 `alerting.enabled` is the parent switch. Setting it to `false` creates no evaluator workload and turns rule execution off on every instance: alert rules and contact points can still be created and viewed, and nothing ever evaluates them. While it is on, `alerting.highAvailability.enabled` picks one of two shapes:
@@ -706,7 +722,7 @@ Afterwards the GVC belongs to you, not the release: `cpln helm uninstall` leaves
 curl -u admin:PASSWORD http://RELEASE_NAME-grafana-alerting.GVC_NAME.cpln.local:3000/api/alertmanager/grafana/api/v2/silences
 ```
 
-**Alerting HA.** No evaluator workload exists; every UI instance evaluates every rule and the stretched Redis tier makes sure exactly one of them sends each notification. Verified in testing by repeatedly destroying every replica in one location while the other two carried alerting exactly once; a whole-region outage has not been simulated, so survival of one follows from that result rather than from a timed failover. Two properties to design around:
+**Alerting HA.** No evaluator workload exists; every UI instance evaluates every rule and the stretched Redis tier makes sure exactly one of them sends each notification. Losing every replica in one location leaves the other locations carrying alerting, each notification still sent once. Two properties to design around:
 
 - **Which location sends is not pinnable.** The sender moves between rollouts and between installs of the same chart, so do not build routing, filtering or egress-IP allowlisting on the assumption that a particular location sends.
 - **An unhealthy Redis tier means duplicate notifications, never silence.** Each instance falls back to sending its own copy and re-converges on its own when Redis returns. Any `helm upgrade` with HA on — including one that changes nothing — also opens a brief duplicate window while the Redis tier is patched.
