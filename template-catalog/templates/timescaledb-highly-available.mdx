@@ -23,7 +23,7 @@ TimescaleDB Community is licensed under the Timescale License (TSL) plus the Pos
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-timescaledb-ha` | Patroni-managed PostgreSQL 18 + TimescaleDB 2.28.3 members (stateful, `replicas` replicas, TCP `5432`, Patroni REST API `8008`); container `patroni-timescaledb` | — |
+| Workload | `RELEASE_NAME-timescaledb-ha` | Patroni-managed PostgreSQL 18 + TimescaleDB 2.31.0 members (stateful, `replicas` replicas, TCP `5432`, Patroni REST API `8008`); container `patroni-timescaledb` | — |
 | Workload | `RELEASE_NAME-etcd` | Consensus store for leader election (stateful, `etcd.replicas` replicas, TCP `2379`/`2380`); container `etcd` | — |
 | Workload | `RELEASE_NAME-timescaledb-ha-proxy` | HAProxy routing TCP `5432` to the current leader; health on `8404`, stats on `8405`; container `haproxy` | `proxy.enabled: true` (default), forced on by `pgbouncer.enabled: true` |
 | Workload | `RELEASE_NAME-pgbouncer` | PgBouncer connection pooler in front of HAProxy (TCP `5432`); container `pgbouncer` | `pgbouncer.enabled: true` |
@@ -80,7 +80,7 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/timescaledb-highly-available \
-  --version 1.2.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set postgres.credentialsSecretName=CREDENTIALS_SECRET_NAME
 ```
 
@@ -161,7 +161,12 @@ volumeset:
     maxCapacity: 100    # maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # free-space threshold that triggers scaling
     scalingFactor: 1.2  # how much to scale up by
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+The snapshot schedule is a 5-field cron in UTC with a single fixed minute; the platform takes snapshots at most hourly and the chart refuses a more frequent schedule at render. Deleting the volume set takes a final snapshot whatever the schedule.
 
 Each member has its own volume of this size. The cluster caps the WAL retained for a member that is offline at a quarter of `volumeset.capacity`, so a member that stays down does not fill the leader's disk; a member that exceeds the cap is re-cloned from the leader when it returns.
 
@@ -170,21 +175,21 @@ Each member has its own volume of this size. The cluster caps the WAL retained f
 ```yaml
 internal_access:
   type: same-gvc        # options: same-gvc, same-org, workload-list
-  workloads:            # only when type is same-gvc or workload-list
+  workloads:            # used with same-gvc or workload-list; PgBouncer and the logical backup are added automatically
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-| Type | Who can reach port `5432` |
+| Type | Who can reach the HAProxy and PgBouncer endpoints on port `5432` |
 |------|-------------|
 | `same-gvc` | Every workload in the same GVC |
 | `same-org` | Every workload in the same org |
 | `workload-list` | Only the workloads listed in `internal_access.workloads` |
 
-The cluster has no public endpoint. The same setting is applied to the members, the HAProxy workload and the PgBouncer workload. A change can take several minutes to take effect — re-test before concluding it did not apply.
+The cluster has no public endpoint. While the proxy or PgBouncer is on (the default), `internal_access` governs those two endpoints and the TimescaleDB members are not governed by it: they accept connections only from this release's own workloads (the members, HAProxy, PgBouncer and the logical backup). Clients must connect through the proxy or PgBouncer endpoint, not to `replica-N` directly. With both off, the members are the entry point and `internal_access` applies to them. A change can take from about 30 seconds to 10 minutes to take effect everywhere; re-test before concluding it did not apply.
 
-<Warning>
-With `workload-list`, the list must also contain the release's own workloads, because the members replicate from each other and HAProxy, PgBouncer and the backup job all connect to them: `//gvc/GVC_NAME/workload/RELEASE_NAME-timescaledb-ha`, `//gvc/GVC_NAME/workload/RELEASE_NAME-timescaledb-ha-proxy`, and `RELEASE_NAME-pgbouncer` and `RELEASE_NAME-timescaledb-ha-backup` when they are enabled — plus your applications. A list without them leaves HAProxy waiting for members it cannot reach.
-</Warning>
+With `workload-list`, list only your own client workloads. The release's own workloads are added for you.
+
+Patroni's REST API on port `8008` requires a login for every change (switchover, restart, reinitialize, `PATCH /config`): user `patroni`, password from the `password` key of your credentials secret. Read-only requests such as `/health`, `/cluster` and `/config` need no login and can be made from within the GVC. See [Checking Cluster State](#checking-cluster-state).
 
 ### etcd Cluster
 
@@ -206,14 +211,19 @@ etcd:
     quotaBackendBytes: 0 # backend size limit in bytes; 0 = etcd's own default of 2 GiB
   volumeset:
     capacity: 10
+    snapshots:
+      schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d    # how long each snapshot is kept
+  # Fixed, not a setting: etcd admits only its own members and this release's
+  # Patroni workload. The chart fills in the list and ignores changes here.
   internal_access:
-    type: same-gvc
-    workloads:
-      #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
+    type: workload-list
+    workloads: []
 ```
 
 - `etcd.replicas` — Must be an **odd** number of at least 3 (3, 5, 7); the chart refuses other values at render. Choose it at install time — the etcd template does not support changing the member count on a running release.
-- `etcd.internal_access` — Must allow the TimescaleDB members to reach etcd on port `2379`. With `workload-list`, include `//gvc/GVC_NAME/workload/RELEASE_NAME-timescaledb-ha` and `//gvc/GVC_NAME/workload/RELEASE_NAME-etcd`.
+- `etcd.internal_access` — Fixed by the chart: etcd accepts connections only from its own members and the TimescaleDB workload, and any value you set here is ignored. Nothing else in the GVC can reach etcd.
+- `etcd.volumeset.snapshots.schedule` — The etcd volumes are snapshotted daily by default; set it to `""` to turn snapshots off.
 
 #### etcd History Compaction
 
@@ -319,13 +329,13 @@ backup:
 
 ## Connecting
 
-This template exposes no public endpoint. Everything below is reachable from inside the GVC, subject to `internal_access.type`.
+This template exposes no public endpoint. Everything below is reachable from inside the GVC, subject to `internal_access.type`. While the proxy or PgBouncer is on, the TimescaleDB members (`replica-N`) and etcd accept connections only from this release's own workloads, so clients connect through the proxy or PgBouncer endpoint.
 
 | What | Address | Notes |
 |---|---|---|
 | TimescaleDB, writes and reads | `RELEASE_NAME-timescaledb-ha-proxy.GVC_NAME.cpln.local:5432` | HAProxy routes to the current leader. Use this unless PgBouncer is enabled. |
 | TimescaleDB, pooled | `RELEASE_NAME-pgbouncer.GVC_NAME.cpln.local:5432` | Only when `pgbouncer.enabled: true`. Prefer it when the pooler is on. |
-| Any member, unrouted | `RELEASE_NAME-timescaledb-ha.GVC_NAME.cpln.local:5432` | Reaches whichever member answers, which may be a read-only replica. For diagnostics only. |
+| Any member, unrouted | `RELEASE_NAME-timescaledb-ha.GVC_NAME.cpln.local:5432` | Reaches whichever member answers, which may be a read-only replica. Reachable only from this release's own workloads while the proxy or PgBouncer is on. |
 | HAProxy health and stats | `RELEASE_NAME-timescaledb-ha-proxy.GVC_NAME.cpln.local:8404/healthz`, `:8405/stats` | HTTP. |
 | Credentials | `cpln secret reveal CREDENTIALS_SECRET_NAME -o yaml` | The `username`, `password` and `database` keys. Never stored in the Helm release. |
 
@@ -377,7 +387,7 @@ Patroni's own tool shows every member, its role, its state and its replication l
 cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --replica RELEASE_NAME-timescaledb-ha-0 --container patroni-timescaledb -- patronictl -c /tmp/patroni_config.yml list
 ```
 
-`/tmp/patroni_config.yml` is the configuration the startup script writes in each member; `patronictl` needs it to find etcd. The same tool shows the cluster-wide settings Patroni keeps in etcd:
+`/tmp/patroni_config.yml` is the configuration the startup script writes in each member; `patronictl` needs it to find etcd, and it also carries the Patroni REST login (user `patroni`, the `password` key of your credentials secret), so commands that change the cluster, such as `switchover`, `restart` and `edit-config`, work when run inside a member with this file. Outside a member they need that login. The same tool shows the cluster-wide settings Patroni keeps in etcd:
 
 ```bash
 cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --replica RELEASE_NAME-timescaledb-ha-0 --container patroni-timescaledb -- patronictl -c /tmp/patroni_config.yml show-config
@@ -517,7 +527,7 @@ Lifecycle rules run in the background; objects are removed within about a day of
 **Neither procedure below has been rehearsed against this template.** Both follow TimescaleDB's own documentation and the chart's configuration, but a restore that has not been practised is not a recovery plan. Rehearse the one you depend on against a scratch release before you need it.
 </Warning>
 
-Restoring hypertables is **not** the vanilla PostgreSQL procedure. The target must run the **same TimescaleDB extension version** as the source (`2.28.3` for the default image — upgrade the extension after restoring, never before), and the data must be loaded with TimescaleDB's background workers stopped and its `timescaledb.restoring` setting on, which is what `timescaledb_pre_restore()` and `timescaledb_post_restore()` do. Loading hypertable rows without that fails with `invalid INSERT on the root table of hypertable`.
+Restoring hypertables is **not** the vanilla PostgreSQL procedure. The target must run the **same TimescaleDB extension version** as the source (`2.31.0` for the default image — upgrade the extension after restoring, never before), and the data must be loaded with TimescaleDB's background workers stopped and its `timescaledb.restoring` setting on, which is what `timescaledb_pre_restore()` and `timescaledb_post_restore()` do. Loading hypertable rows without that fails with `invalid INSERT on the root table of hypertable`.
 
 #### Restoring the Scheduled pg_dumpall Backup
 
@@ -676,6 +686,25 @@ cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --replica LEADER_M
 - If you set `timescaledb.enable_columnarscan` (now `timescaledb.debug_enable_columnarscan`) or a granular refresh setting (now `timescaledb.cagg_granular_refresh_*`), move it to the new name.
 - PostgreSQL 18.6 allows only the `pgoutput` and `test_decoding` logical decoding plugins by default; a consumer using another plugin needs it added to `output_plugin_libraries` (see the [18.6 release notes](https://www.postgresql.org/docs/release/18.6/)).
 
+### Upgrading From 1.x
+
+Version 2.0.0 closes the cluster's internals to everything outside the release and removes the cluster password from Patroni's shared configuration. The data, credentials and connection endpoints are unchanged and no new secret or value is needed. Upgrade with `cpln helm upgrade` using your existing values.
+
+- **Clients that connect to a member directly stop working.** While the proxy or PgBouncer is on (the default), the TimescaleDB members accept connections only from this release's own workloads. Anything that connected to `replica-N.RELEASE_NAME-timescaledb-ha…:5432`, or to etcd, must move to the proxy or PgBouncer endpoint (see [Connecting](#connecting)) before you upgrade. With both off, the members keep `internal_access`.
+- **etcd is fixed to the release.** It accepts only its own members and the TimescaleDB workload, and `etcd.internal_access` is no longer a setting; any value you set is ignored.
+- **Patroni REST changes need a login.** `patronictl` commands run inside a member keep working because the configuration file carries the login. Direct REST calls that change the cluster, and `patronictl` run elsewhere, need user `patroni` and the `password` key of your credentials secret.
+- **The superuser and replication password is removed from Patroni's shared configuration.** Versions up to 1.4.0 stored it there, readable on port `8008` at `/config`. Every member deletes the stored copy when it starts, so the upgrade cleans an existing cluster without any step from you. To confirm, this prints `0`:
+
+```bash
+cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --container patroni-timescaledb \
+  -- bash -c 'curl -s localhost:8008/config | grep -c password'
+```
+
+- **Daily snapshots of the data volumes turn on** when upgrading from 1.2.1 or earlier, and of the etcd volumes when upgrading from 1.3.0 or earlier. Set `volumeset.snapshots.schedule: ""` or `etcd.volumeset.snapshots.schedule: ""` to keep them off.
+- **The cloud identity no longer attaches the `cpln-connector` AWS policy.** Only your own bucket-scoped policy is attached, and no action is needed.
+
+A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+
 ### Scaling and Availability
 
 - **Leader loss fails over automatically.** When the leader stops answering, Patroni promotes the most up-to-date replica and HAProxy's health checks move port `5432` to it. Writes are refused in between and connections open at that moment are reset — build retry with backoff into your applications.
@@ -723,9 +752,9 @@ cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --replica LEADER_M
   <Accordion title="HAProxy logs 'waiting for patroni endpoints to answer before starting haproxy'">
     **Symptom:** `RELEASE_NAME-timescaledb-ha-proxy` never becomes ready and `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-timescaledb-ha-proxy"}' --limit 50 --since 10m` repeats `tsdb-ha proxy: waiting for patroni endpoints to answer before starting haproxy — pgN (...) not responding yet`.
 
-    **Cause:** HAProxy will not start until every member's Patroni REST API answers on port `8008`. Either the members are still starting (normal for the first minutes of an install), or `internal_access.type: workload-list` does not include the proxy workload, so it cannot reach them.
+    **Cause:** HAProxy will not start until every member's Patroni REST API answers on port `8008`. Either the members are still starting (normal for the first minutes of an install).
 
-    **Fix:** wait for `RELEASE_NAME-timescaledb-ha` to become ready. If it is ready and HAProxy still waits, add `//gvc/GVC_NAME/workload/RELEASE_NAME-timescaledb-ha-proxy` to `internal_access.workloads` as described in [Internal Access](#internal-access). The container gives up and restarts after ten minutes, so it recovers on its own once the members are reachable.
+    **Fix:** wait for `RELEASE_NAME-timescaledb-ha` to become ready. The container gives up and restarts after ten minutes, so it recovers on its own once the members are reachable.
   </Accordion>
   <Accordion title="Members restart-loop with exitCode 0 and reason Completed">
     **Symptom:** the TimescaleDB members restart repeatedly with a climbing restart count in `cpln workload get-deployments RELEASE_NAME-timescaledb-ha --gvc GVC_NAME -o yaml`, each exit reading `exitCode: 0` and `reason: Completed`, while nothing in the database logs looks wrong.
@@ -775,12 +804,13 @@ cpln workload exec RELEASE_NAME-timescaledb-ha --gvc GVC_NAME --replica LEADER_M
 
 - **Never turn `multiZone` or `etcd.multiZone` off once it has been on.** Each replica's volume stays in the zone it was created in, so with multi-zone off a replica whose volume is in another zone cannot be scheduled and the rollout stops at it. Turning one on later is safe. `cpln helm upgrade` does not reuse earlier values, so keep the setting in your values file on every upgrade. To recover, upgrade again with it on, then force a redeployment of the affected workload.
 - **Create the credentials secret before installing.** A reference to a secret that does not exist wedges the members with no log output; see [Prerequisites](#prerequisites) for the one command that shows the reason.
-- **Connect through HAProxy** (`RELEASE_NAME-timescaledb-ha-proxy`), or PgBouncer when enabled. A member reached directly may be a read-only replica.
+- **Connect through HAProxy** (`RELEASE_NAME-timescaledb-ha-proxy`), or PgBouncer when enabled. While either is on, the TimescaleDB members and etcd accept connections only from this release's own workloads, so a client cannot connect to `replica-N` directly.
+- **Patroni REST changes need a login:** user `patroni`, password from the `password` key of your credentials secret. Inside a member, `patronictl -c /tmp/patroni_config.yml` supplies it.
 - **Credentials are applied only when the cluster is first initialized**, and the `repl` replication role shares the superuser password. Rotate in the order given in [Rotating the Password](#rotating-the-password).
 - **The TimescaleDB extension is created only in the database your secret names.** Run `CREATE EXTENSION IF NOT EXISTS timescaledb` in any other database before creating hypertables there.
 - **Keep `replicas` at 3 or more and `etcd.replicas` odd**, and choose `etcd.replicas` at install time.
 - **Do not change `etcd.tuning` to disable compaction** — an uncompacted etcd takes the whole cluster read-only months later.
-- **With `workload-list` access, list the release's own workloads** as well as your applications, or HAProxy cannot reach the members.
+- **With `workload-list` access, list only your client workloads**; the release's own workloads are added for you.
 - **Backups are logical only** — a scheduled `pg_dumpall` with no WAL archiving or point-in-time recovery. Keep `backup.resources.memory` at `512Mi` or more.
 - **Restore procedures are unverified on this template**, and the scheduled whole-cluster dump does not fit TimescaleDB's documented single-database restore directly — rehearse against a scratch release, and take a per-database `pg_dump -Fc` for anything you must be able to restore.
 - **`cpln helm uninstall` deletes both volume sets** and the data with them; the TimescaleDB volume set leaves a final snapshot for 7 days. Your credentials secrets are yours and are left alone.
