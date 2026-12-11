@@ -102,7 +102,7 @@ global:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-multi-location \
-  --version 2.0.1 --gvc GVC_NAME -f postgres-locations.yaml \
+  --version 3.0.0 --gvc GVC_NAME -f postgres-locations.yaml \
   --set postgres.credentialsSecretName=POSTGRES_CREDENTIALS_SECRET_NAME
 ```
 
@@ -227,36 +227,41 @@ volumeset:
     maxCapacity: 100 # GiB, when autoscaling is enabled
     minFreePercentage: 10 # free-space trigger
     scalingFactor: 1.2 # growth multiplier
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
-- `volumeset.capacity` — Initial size in GiB of the volume every member gets for `PGDATA` (minimum 10). The volume set keeps snapshots for 7 days and takes a final snapshot when it is deleted.
+- `volumeset.capacity` — Initial size in GiB of the volume every member gets for `PGDATA` (minimum 10).
+- `volumeset.snapshots.*` — Daily snapshots by default, kept 7 days. The schedule is a 5-field cron in UTC with a single fixed minute, at most hourly (the chart refuses a more frequent one); `""` turns snapshots off. Deleting the volume set takes a final snapshot whatever the schedule.
 - `volumeset.autoscaling.*` — Grow the volume automatically when free space drops below `minFreePercentage`, multiplying the capacity by `scalingFactor` up to `maxCapacity`. The growth event itself has not been exercised on this template.
 
 ### Internal Access
 
 ```yaml
+# Who may connect to the client entry points: the proxy and PgBouncer. The
+# Patroni members admit only this release's own workloads while the proxy is
+# on; with proxy.enabled and pgbouncer.enabled both false, clients connect to
+# the members directly and this applies to them instead.
 internalAccess:
   type: same-gvc # options: same-gvc, same-org, workload-list
-  # Only used when type is workload-list. This chart's OWN workloads (Patroni,
-  # the proxy, PgBouncer, the backup cron) are added automatically — the list
-  # also governs Patroni-to-Patroni replication and the proxy's health checks,
-  # so a list naming only clients would cut the cluster off from itself. List
-  # your clients here; do not list this release's workloads.
+  # Only used when type is workload-list. This chart's OWN workloads are added
+  # automatically. List your clients here; do not list this release's workloads.
   workloads: []
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-`internalAccess` applies to the PostgreSQL, HAProxy and PgBouncer tiers alike. There is no public access — every endpoint is internal to Control Plane.
+There is no public access — every endpoint is internal to Control Plane. While the proxy or PgBouncer is on (the default), `internalAccess` governs those two entry points. The PostgreSQL members (port `5432` and the Patroni REST API on `8008`) are not governed by it: they accept connections only from this release's own workloads, so clients connect through the proxy or PgBouncer endpoint, not to `replica-N` directly. With both off, the members are the entry point and `internalAccess` applies to them.
 
-| Type | Who can reach port `5432` |
+| Type | Who can reach port `5432` on the entry points |
 |------|-------------|
 | `same-gvc` | Every workload in the same GVC (default). Traffic between locations inside one GVC is same-GVC traffic, so a stretched cluster needs no extra rule. |
 | `same-org` | Every workload in the same org |
 | `workload-list` | Only the workload links in `internalAccess.workloads`, plus this release's own workloads, which the template appends for you |
 
-<Warning>
-**The bundled etcd tier is a separate knob and is not covered by that.** `etcd.internalAccess` has its own list, and the etcd chart appends only its *own* workload. If you set `etcd.internalAccess.type: workload-list` you must add `//gvc/GVC_NAME/workload/RELEASE_NAME-postgres` to `etcd.internalAccess.workloads` by hand, or Patroni loses its consensus store.
-</Warning>
+The bundled etcd accepts connections only from its own members and this release's Patroni workload. It is not configurable.
+
+The Patroni REST API refuses changes without a login: user `patroni`, password from the `password` key of your credentials secret. See [Managing the Cluster With patronictl](#managing-the-cluster-with-patronictl).
 
 A change to `internalAccess` can take several minutes to take effect in every location — re-test before concluding it did not apply.
 
@@ -389,21 +394,25 @@ etcd:
     quotaBackendBytes: 0 # backend size limit in bytes; 0 = etcd's own default of 2 GiB
   volumeset:
     capacity: 10
+    snapshots:
+      schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d    # how long each snapshot is kept
+  # Fixed, not a setting: etcd admits only its own members and this release's
+  # Patroni workload. The chart fills in the list and ignores changes here.
   internalAccess:
-    type: same-gvc
-    # etcd adds its OWN workload automatically, but not this chart's Patroni
-    # workload. If you set type to workload-list here you MUST add
-    # //gvc/YOUR_GVC/workload/RELEASE-postgres yourself, or Patroni loses its DCS.
+    type: workload-list
     workloads: []
   recovery:
     # EMERGENCY ONLY — see "Recovering from a lost location" in the README.
     forceNewClusterInLocation: ""
 ```
 
-The `etcd` block is passed straight through to the bundled [etcd Multi-Location](/template-catalog/templates/etcd-multi-location) chart, pinned to **2.0.0**, which is where its image, resources, Raft timers, storage and access settings are documented in full. It reads its location list from the same `global.locations`.
+The `etcd` block is passed straight through to the bundled [etcd Multi-Location](/template-catalog/templates/etcd-multi-location) chart, pinned to **2.1.0**, which is where its image, resources, Raft timers, storage and access settings are documented in full. It reads its location list from the same `global.locations`.
 
 - `etcd.tuning.autoCompactionMode` / `autoCompactionRetention` / `quotaBackendBytes` — Leave at the defaults. Patroni renews its leader lease every few seconds and every renewal is an etcd revision, so an uncompacted backend grows with time alone until etcd goes read-only and takes the database's failover with it. Compaction cannot be switched off, only retuned; see [Compaction and Backend Growth](/template-catalog/templates/etcd-multi-location#compaction-and-backend-growth) for the mechanism and the accepted value formats.
 - `etcd.tuning.heartbeatIntervalMs` / `electionTimeoutMs` — The Raft timers, tuned for cross-region round trips; raise both in proportion if your locations are more than about 250 ms apart.
+- `etcd.internalAccess` — Fixed by the chart; any value you set is ignored. Nothing but the Patroni workload can reach etcd.
+- `etcd.volumeset.snapshots.schedule` — The etcd volumes are snapshotted daily by default; set it to `""` to turn snapshots off.
 - `etcd.recovery.forceNewClusterInLocation` — Leave empty in normal operation. It is the manual recovery path for a two-location cluster that has lost a location permanently; see [Recovering From a Lost Location](#recovering-from-a-lost-location).
 
 ## Connecting
@@ -414,8 +423,8 @@ The cluster has no public endpoint: external inbound traffic is closed and no lo
 |---|---|---|
 | PostgreSQL, current primary | `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:5432` | The address to give applications. Every location's proxy reaches the same primary, wherever it is. |
 | PostgreSQL, pooled | `RELEASE_NAME-postgres-pgbouncer.GVC_NAME.cpln.local:5432` | Only when `pgbouncer.enabled: true`. Prefer it when the pooler is on. |
-| One specific member | `replica-INDEX.RELEASE_NAME-postgres.LOCATION.GVC_NAME.cpln.local:5432` | `LOCATION` is a name from `global.locations`, `INDEX` is `0` to `replicas - 1`. Useful for read-only queries against a nearby replica; a client using these has to discover which member is the primary itself. |
-| Patroni REST API | Port `8008` on the same per-member names | `GET /primary` answers `200` only on the leader, `/replica` only on a replica, `/health` on any running member. |
+| One specific member | `replica-INDEX.RELEASE_NAME-postgres.LOCATION.GVC_NAME.cpln.local:5432` | `LOCATION` is a name from `global.locations`, `INDEX` is `0` to `replicas - 1`. Useful for read-only queries against a nearby replica; a client using these has to discover which member is the primary itself. Reachable only from this release's own workloads while the proxy or PgBouncer is on. |
+| Patroni REST API | Port `8008` on the same per-member names | `GET /primary` answers `200` only on the leader, `/replica` only on a replica, `/health` on any running member. Reachable only from this release's own workloads while the proxy or PgBouncer is on; changes need user `patroni` and the credentials secret's `password`. |
 | HAProxy health and stats | `RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local:8404/healthz` and `:8405/stats` | `/healthz` is healthy while a primary backend is reachable. |
 | Credentials | `cpln secret reveal POSTGRES_CREDENTIALS_SECRET_NAME -o yaml` | The `username`, `password` and `database` keys. Never stored in the Helm release. |
 
@@ -688,7 +697,7 @@ The `password` key is applied when the cluster first bootstraps and is then used
 
 ### Managing the Cluster With patronictl
 
-`patronictl` is in the image and reads the config the startup script writes to `/tmp/patroni_config.yml`. Run it inside any member; `--location` picks the member, and any name from `global.locations` will do. Members are named `RELEASE_NAME-postgres-LOCATION-INDEX`.
+`patronictl` is in the image and reads the config the startup script writes to `/tmp/patroni_config.yml`. Run it inside any member; the file also carries the Patroni REST login (user `patroni`, the credentials secret's `password`), so commands that change the cluster work there. `--location` picks the member, and any name from `global.locations` will do. Members are named `RELEASE_NAME-postgres-LOCATION-INDEX`.
 
 ```bash
 # Every member, its location, role, timeline and replication lag
@@ -811,6 +820,17 @@ Version 2.0.1 moves the default image to `controlplanecorporation/patroni-postgr
 
 - If your values pin `image` to `controlplanecorporation/patroni-postgres` 0.7 or earlier, the chart refuses to render: set it to `0.8`, or remove `image` from your values.
 
+### Upgrading From 2.x
+
+Version 3.0.0 locks down the cluster's internals. Upgrade in place with `cpln helm upgrade` using your existing values; there is nothing to add.
+
+- **Clients that connect to a member directly stop working.** While the proxy or PgBouncer is on (the default), only this release's own workloads can reach the PostgreSQL members (port `5432` and the Patroni REST API on `8008`). A client that connects to a `replica-N.RELEASE_NAME-postgres…` address from outside the release must move to the proxy or PgBouncer endpoint (see [Connecting](#connecting)) before you upgrade. With both off, the members keep `internalAccess`.
+- **Only the Patroni workload can reach etcd.** Anything else that read or wrote etcd stops working. `etcd.internalAccess` is no longer a setting.
+- **Patroni REST changes need a login** (switchover, failover, restart, reinitialize, `PATCH /config`): user `patroni`, password from the `password` key of your credentials secret. Reads such as `GET /cluster`, `/config` and `/primary` stay open to this release's own workloads. `patronictl` run inside a member picks the login up from its configuration file.
+- **The database password is removed from the Patroni configuration in etcd.** Every member deletes the stored copy on its first start after the upgrade.
+- **Daily snapshots turn on** for the data volumes when upgrading from 2.0.1 or earlier, and for the etcd volumes when upgrading from 2.1.0 or earlier. Set `volumeset.snapshots.schedule: ""` or `etcd.volumeset.snapshots.schedule: ""` to keep them off.
+- Like every upgrade of this chart, it restarts all members together: stop writes first (see [Important Notes](#important-notes)).
+
 ### Scaling and Availability
 
 What the cluster survives follows from the quorum table in [Locations and Quorum](#locations-and-quorum); the points below are how each case plays out.
@@ -841,7 +861,7 @@ With **two locations**, losing one loses consensus quorum permanently: the survi
 
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-multi-location \
-      --version 2.0.1 --gvc GVC_NAME -f postgres-locations.yaml \
+      --version 3.0.0 --gvc GVC_NAME -f postgres-locations.yaml \
       --set postgres.credentialsSecretName=POSTGRES_CREDENTIALS_SECRET_NAME \
       --set etcd.recovery.forceNewClusterInLocation=LOCATION_NAME
     ```
@@ -986,7 +1006,9 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "[patroni]"' --
 - **Every `cpln helm upgrade` can restart members in every location together, including a no-op one.** Expect a brief write outage.
 - **A `cpln helm upgrade` restarts every member together and can lose writes acknowledged just before it, so stop writes for the upgrade.**
 - **Existing data survives an upgrade** apart from those last writes. The same applies to changing `primaryLocation`, `global.locations` or `backup.mode`.
-- **With `internalAccess.type: workload-list`, list only your clients** — this release's own tiers are added for you. The bundled etcd tier is separate: `etcd.internalAccess.type: workload-list` requires adding `//gvc/GVC_NAME/workload/RELEASE_NAME-postgres` by hand.
+- **With `internalAccess.type: workload-list`, list only your clients** — this release's own tiers are added for you.
+- **Connect through the proxy or PgBouncer.** While either is on, the members and etcd accept connections only from this release's own workloads, so a client cannot connect to `replica-N` directly.
+- **Patroni REST changes need a login:** user `patroni`, password from the `password` key of your credentials secret. `patronictl` inside a member supplies it.
 - **Leave etcd compaction at its defaults.** An uncompacted consensus store goes read-only and takes the database's failover with it.
 - **A WAL-G backup cannot be restored into the running cluster through this template.** The archive is restorable outside the release; see [Restoring a Backup](#restoring-a-backup).
 - **`cpln helm uninstall` deletes the volume sets**, and the database with them, after a final snapshot kept 7 days. Your credentials secret is yours and is left alone.

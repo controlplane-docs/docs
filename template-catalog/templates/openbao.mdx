@@ -20,7 +20,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
 | Workload | `RELEASE_NAME-openbao` | OpenBao server (stateful, 1 replica, container `openbao`): HTTP API and web UI on port `8200`, integrated raft storage | — |
-| Volume Set | `RELEASE_NAME-openbao-data` | `/openbao/data` — the raft store holding every secret, auth mount, policy and the cluster state, on a 10 GiB `ext4` general-purpose SSD volume; a final snapshot is taken when the volume set is deleted and kept 7 days | — |
+| Volume Set | `RELEASE_NAME-openbao-data` | `/openbao/data` — the raft store holding every secret, auth mount, policy and the cluster state, on a 10 GiB `ext4` general-purpose SSD volume; daily snapshots (03:00 UTC, kept 7 days) plus a final snapshot when the volume set is deleted | — |
 | Secret | `RELEASE_NAME-openbao-config` | Opaque secret holding the rendered HCL server configuration, file-mounted at `/openbao/config/config.hcl` | — |
 | Identity | `RELEASE_NAME-openbao-identity` | Bound to the workload; in the `awskms` and `gcpckms` seal modes it also carries the cloud account link the server uses to reach your KMS key | — |
 | Policy | `RELEASE_NAME-openbao-policy` | Grants the identity `reveal` on the config secret and, in `static` mode, on the unseal-key secret you created — nothing else | — |
@@ -159,9 +159,11 @@ Install the chart from the marketplace registry, pointing the default static sea
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/openbao \
-  --version 1.0.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set seal.static.secretName=SECRET_NAME
 ```
+
+The server is installed private and stays not ready until you initialize it once (see [First Run](#first-run)); public access is refused until you then set `initialized: true`.
 
 For a KMS seal, set `seal.type` and the matching `seal.aws.*` or `seal.gcp.*` keys instead of `seal.static.secretName` — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup).
 
@@ -262,15 +264,26 @@ In every mode the server unseals itself on boot with no operator action. In the 
 ```yaml
 volumeset:
   capacity: 10 # GiB (minimum 10) — raft data: all secrets, auth config, cluster state
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
-The volume holds the raft store: every secret, auth mount, policy and the cluster state. Data survives restarts, redeployments and `helm upgrade`. Uninstalling deletes the volume set (a final snapshot is kept for 7 days), and a reinstall comes up uninitialized.
+The volume holds the raft store: every secret, auth mount, policy and the cluster state. Data survives restarts, redeployments and `helm upgrade`. Daily snapshots are kept for `retentionDuration`; set `schedule: ""` to turn them off. Uninstalling deletes the volume set (a final snapshot is taken whatever the schedule), and a reinstall comes up uninitialized.
+
+### Initialization
+
+```yaml
+initialized: false               # set true only after `bao operator init` has run (see First Run)
+```
+
+The server stays not ready until it is initialized, and the chart refuses to render with `publicAccess.enabled: true` while this is `false`. Set it to `true` in the same upgrade that turns public access on, after you have run `bao operator init`.
 
 ### Access
 
 ```yaml
 publicAccess:
-  enabled: false # true = HTTPS API + web UI on the auto *.cpln.app endpoint
+  enabled: false # true = HTTPS API + web UI on the auto *.cpln.app endpoint; needs initialized: true
 internalAccess:
   type: same-gvc # none | same-gvc | same-org | workload-list
   workloads: [] # used only with workload-list
@@ -278,7 +291,7 @@ internalAccess:
   #   - //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-Public access is off by default: a fresh server is uninitialized and its first login is the root token, so initialize it and configure authentication over a private tunnel first (see [First Run](#first-run)), then set `publicAccess.enabled: true` and upgrade the release when you want the API and web UI on the `*.cpln.app` endpoint. A change to either access knob can take several minutes to take effect — re-test before concluding it did not apply.
+Public access is off by default: a fresh server is uninitialized and its first login is the root token, so initialize it and configure authentication over a private tunnel first (see [First Run](#first-run)), then set `initialized: true` and `publicAccess.enabled: true` and upgrade the release when you want the API and web UI on the `*.cpln.app` endpoint. A change to either access knob can take several minutes to take effect — re-test before concluding it did not apply.
 
 | Type | Who can reach port `8200` internally |
 |------|-------------|
@@ -303,11 +316,11 @@ The API is Vault-compatible, so existing Vault clients and SDKs work by pointing
 cpln workload exec RELEASE_NAME-openbao --gvc GVC_NAME --container openbao -- bao status
 ```
 
-Right after install the output shows `Initialized false` and `Sealed true` — that is the expected state until you initialize it.
+Before initialization the output shows `Initialized false` and `Sealed true` — that is the expected state until you initialize it.
 
 ### First Run
 
-The server boots reachable but **uninitialized**. Initialize it exactly once; from then on every restart auto-unseals.
+Install with `publicAccess.enabled: false` (the default). The server boots **uninitialized and stays not ready**: it receives no traffic, and the platform restarts it periodically until it is initialized. The restarts lose nothing, because an uninitialized server holds no data. Initialize it exactly once; from then on every restart auto-unseals.
 
 <Steps>
   <Step title="Initialize the server">
@@ -327,6 +340,9 @@ The server boots reachable but **uninitialized**. Initialize it exactly once; fr
 
     `Initialized true` and `Sealed false` means the seal mechanism is working; the server will return to this state on its own after every restart.
   </Step>
+  <Step title="Record the initialization">
+    Set `initialized: true` in your values file and upgrade the release. This is required before public access can be turned on, and changes nothing else about the running server.
+  </Step>
   <Step title="Log in">
     Open a tunnel and use the web UI or the `bao` CLI from your own machine:
 
@@ -342,7 +358,7 @@ The server boots reachable but **uninitialized**. Initialize it exactly once; fr
     ```
   </Step>
   <Step title="Set up real authentication and retire the root token">
-    Enable an auth method for people and workloads (for example `userpass`, `oidc` or `approle`), write policies, and then revoke the initial root token as upstream recommends. A new root token can be generated later with the recovery keys if it is ever needed. Only after this is in place consider `publicAccess.enabled: true`.
+    Enable an auth method for people and workloads (for example `userpass`, `oidc` or `approle`), write policies, and then revoke the initial root token as upstream recommends. A new root token can be generated later with the recovery keys if it is ever needed. Only after this is in place consider `publicAccess.enabled: true` (together with `initialized: true`).
   </Step>
 </Steps>
 
@@ -352,9 +368,17 @@ The server boots reachable but **uninitialized**. Initialize it exactly once; fr
 
 ## Operations
 
+### Upgrading from 1.x
+
+An initialized 1.x release keeps its data, keys and root token; nothing to re-run.
+
+- **A public release must add `initialized: true`** to its values, or the upgrade fails at render with a message saying so. A private release needs nothing.
+- **The server is ready only once initialized.** An initialized server is unaffected; a 1.x release that never ran `bao operator init` goes not ready until you run it.
+- **From 1.0.0 or earlier, daily volume snapshots turn on.** Set `volumeset.snapshots.schedule: ""` to keep them off.
+
 ### Backing Up
 
-The chart schedules no backups of its own. Two paths are available:
+The chart takes daily volume snapshots (`volumeset.snapshots`) and no raft snapshots. Two paths are available for on-demand copies:
 
 **Volume set snapshot.** Snapshots the raft volume as a whole. Take one before upgrades or risky changes:
 
@@ -385,7 +409,7 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
 
 - The template deploys a single replica with no `replicas` knob; raft runs with one member, so there is no failover.
 - A node failure reschedules the server and reattaches the same volume, and the server unseals itself on the way back up. The exposure is a short restart gap, not data loss or a manual unseal.
-- The volume set is snapshotted only when it is deleted (final snapshot, kept 7 days); use [Backing Up](#backing-up) for point-in-time copies.
+- The volume set is snapshotted daily (`volumeset.snapshots`) and once more when it is deleted; use [Backing Up](#backing-up) for point-in-time copies.
 
 ### Troubleshooting
 
@@ -406,10 +430,10 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
 
     **Fix:** create the secret as in [Static Seal](#static-seal). The deployment recovers on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-openbao --gvc GVC_NAME`.
   </Accordion>
-  <Accordion title="Health endpoint returns 501 and bao status says Initialized false">
-    **Symptom:** the workload is ready, but `GET /v1/sys/health` returns `501` and `bao status` reports `Initialized false`, `Sealed true`.
+  <Accordion title="Workload is not ready and bao status says Initialized false">
+    **Symptom:** the workload stays not ready and is restarted periodically, `GET /v1/sys/health` returns `501`, and `bao status` reports `Initialized false`, `Sealed true`.
 
-    **Cause:** this is a fresh server that has not been initialized yet. The readiness probe deliberately treats the uninitialized and sealed states as healthy so the API and UI stay reachable for the one-time initialization — restarting the workload will not change it.
+    **Cause:** this is a fresh server that has not been initialized yet. The server is ready only once initialized, so it receives no traffic until then — restarting the workload will not change it.
 
     **Fix:** run `bao operator init` once as described in [First Run](#first-run).
   </Accordion>
@@ -421,7 +445,7 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
     **Fix:** grant both `roles/cloudkms.cryptoKeyEncrypterDecrypter` and `roles/cloudkms.viewer` on the key to the service account named by the identity's `status.objectName` — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup). The workload recovers on its own. Confirm the identity is healthy with `cpln identity get RELEASE_NAME-openbao-identity --gvc GVC_NAME -o yaml` (`status.gcp.usable`).
   </Accordion>
   <Accordion title="awskms server is ready but bao operator init fails with a KMS error">
-    **Symptom:** in `awskms` mode the workload is ready and uninitialized, and `bao operator init` fails with an AWS KMS access or key error instead of printing recovery keys.
+    **Symptom:** in `awskms` mode the workload is uninitialized, and `bao operator init` fails with an AWS KMS access or key error instead of printing recovery keys.
 
     **Cause:** `seal.aws.kmsKeyId` or `seal.aws.region` does not match the key, or the IAM policy named in `seal.aws.policyName` does not grant `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` on it. A wrong key does not stop the server from booting; it surfaces at the first seal operation.
 
@@ -450,9 +474,10 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
 - **Do not switch `seal.type` after initialization** — changing modes requires an OpenBao seal migration, not a values change.
 - **`gcpckms` needs its key grant applied after install** — the workload crash-loops on `cloudkms.cryptoKeys.get` until both roles are granted on the key, then recovers on its own.
 - **Keep `openbao.image` on the 2.6.x line** — 2.7 moves the KMS seals into external plugins and would break `awskms` and `gcpckms`.
-- **Private by default** — initialize and configure authentication through `cpln port-forward`, then set `publicAccess.enabled: true` to expose the API and web UI on the canonical endpoint.
+- **Private by default** — initialize and configure authentication through `cpln port-forward`, then set `initialized: true` and `publicAccess.enabled: true` to expose the API and web UI on the canonical endpoint. Public access is refused at render while `initialized` is `false`.
+- **If the exec session drops before `bao operator init` prints its output**, the keys are lost while the server is initialized: uninstall and reinstall (nothing is stored yet), then initialize again.
 - **Data survives restarts and upgrades; uninstall deletes the volume set** (a final snapshot is kept for 7 days) and leaves your unseal-key secret in place. A reinstall starts uninitialized.
-- **No backups are scheduled** — take volume set or raft snapshots yourself, and remember a snapshot is only readable under the same seal key.
+- **Daily volume snapshots are on by default** (`volumeset.snapshots`); take raft snapshots yourself as well, and remember a snapshot is only readable under the same seal key.
 
 ## External References
 

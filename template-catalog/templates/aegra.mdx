@@ -1,7 +1,7 @@
 ---
 title: Aegra
 icon: /template-catalog/templates/icons/aegra.png
-description: Aegra open-source agent server compatible with the LangGraph Agent Server API, running your own LangGraph agents on bundled PostgreSQL with pgvector and Redis. Single by default, optional HA PostgreSQL and replicas. Deploys into an existing GVC; one database credentials secret must exist first.
+description: Aegra open-source agent server compatible with the LangGraph Agent Server API, running your LangGraph agents on bundled PostgreSQL with pgvector and Redis. Single or HA. Deploys into an existing GVC; a database credentials secret must exist first; public access needs an auth handler.
 keywords: ['aegra', 'langgraph', 'langgraph server', 'langgraph platform alternative', 'langsmith deployment alternative', 'agent server', 'ai agents', 'langchain', 'assistants api', 'background runs', 'streaming', 'checkpoints', 'langfuse', 'pgvector']
 ---
 
@@ -42,7 +42,7 @@ This template does not create a GVC. It deploys into an existing GVC that you al
 | Policy | `RELEASE_NAME-redis-policy` | Grants the Redis identity access to its configuration secret | — |
 | Secret | `RELEASE_NAME-redis-config` | Redis configuration | — |
 
-The template creates no credentials. The API is reachable only from inside the GVC until you set `publicAccess.enabled: true`.
+The template creates no credentials. The API is reachable only from inside the GVC until you set `publicAccess.enabled: true`, which also needs `auth.handlerConfigured: true` and an image with an auth handler (see [Authentication](#authentication)).
 
 ## Prerequisites
 
@@ -79,7 +79,7 @@ The only required value is the name of the database credentials secret from [Pre
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/aegra \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.0.0 --gvc GVC_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
 
@@ -115,7 +115,7 @@ To install with the CLI, UI, Terraform or Pulumi, follow the instructions for yo
 
 ```yaml
 aegra:
-  image: upstreamyard/aegra:0.11.0   # your agent image (see Bring Your Own Agent)
+  image: upstreamyard/aegra:0.13.3   # your agent image (see Bring Your Own Agent)
   # set aegra.replicas: 2 and postgresHA.enabled: true for near-zero-downtime upgrades and failover
   replicas: 1                   # 1-10
   resources:
@@ -135,11 +135,20 @@ agentSecrets:
   keys: []                      # each listed key becomes an env var, e.g. [OPENAI_API_KEY]
 ```
 
+### Authentication
+
+```yaml
+auth:
+  handlerConfigured: false      # true = your image has a handler; the chart sets AUTH_TYPE=custom. Required for publicAccess
+```
+
+Aegra checks callers only through an auth handler that **your image** names in `aegra.json`; the default image has none. The chart refuses `publicAccess.enabled: true` until you set `auth.handlerConfigured: true`, and with it set the chart sets `AUTH_TYPE=custom`, so Aegra refuses to start (`AuthLoadError` in the logs) when `aegra.json` names no handler or the handler does not load. A broken image never serves without auth. `AUTH_TYPE` in `aegra.extraEnv` or `agentSecrets.keys` is refused. Build your image on Aegra 0.13.0 or later. See [Authentication handler](#authentication-handler) for a working example.
+
 ### Access
 
 ```yaml
 publicAccess:
-  enabled: false                # true = public *.cpln.app URL. Aegra has NO auth unless your image adds a handler
+  enabled: false                # true = public *.cpln.app URL; refused unless auth.handlerConfigured is true
 internalAccess:
   type: same-gvc                # none | same-gvc | same-org | workload-list
   workloads: []                 # used only with workload-list
@@ -240,10 +249,10 @@ redis:
 
 ### Bring Your Own Agent
 
-The default image is a community build of Aegra 0.11.0 with Aegra's example agents: the graph `stress_test` runs with no model key, and `agent` needs `OPENAI_API_KEY` in the agent secrets. To serve your own graphs, build an image from it with your code and an `aegra.json`:
+The default image is a community build of Aegra 0.13.3 with Aegra's example agents: the graph `stress_test` runs with no model key, and `agent` needs `OPENAI_API_KEY` in the agent secrets. To serve your own graphs, build an image from it with your code and an `aegra.json`:
 
 ```dockerfile
-FROM upstreamyard/aegra:0.11.0
+FROM upstreamyard/aegra:0.13.3
 USER root
 COPY requirements.txt /app/agents/requirements.txt
 RUN pip install --no-cache-dir -r /app/agents/requirements.txt
@@ -267,16 +276,76 @@ cpln image build --name my-agent:1 --dockerfile Dockerfile --push
 
 Only your graphs are served; the example agents of the default image are not registered. Each graph is listed in `/assistants/search` with a generated id, and its `graph_id` is the name you listed in `aegra.json`. Run it by passing that name as `"assistant_id": "my_agent"`.
 
+### Authentication handler
+
+Aegra lets every caller in as `anonymous` unless the `aegra.json` in your image names an auth handler: a Python function that reads the request headers and returns a user or raises ([Aegra authentication](https://docs.aegra.dev/guides/authentication)). The default image has none, so keep `publicAccess` off with it and use `cpln port-forward`.
+
+To add one, put a handler next to your graphs, name it in `aegra.json`, and build the image as in [Bring Your Own Agent](#bring-your-own-agent). This handler accepts one shared API key in the `X-Api-Key` header, the header the hosted Agent Chat UI sends:
+
+```python
+# my_auth.py
+import hmac
+import os
+
+from langgraph_sdk import Auth
+
+auth = Auth()
+
+
+@auth.authenticate
+async def authenticate(headers: dict) -> dict:
+    expected = os.environ.get("AEGRA_API_KEY", "")
+    supplied = headers.get("x-api-key", "")
+    if not expected or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise Auth.exceptions.HTTPException(status_code=401, detail="Invalid or missing API key")
+    return {"identity": "api-key-user", "is_authenticated": True}
+```
+
+```json
+{
+  "dependencies": ["."],
+  "graphs": { "my_agent": "./my_agent/graph.py:graph" },
+  "auth": { "path": "./my_auth.py:auth" }
+}
+```
+
+Create the key as an agent secret and pass it to the handler:
+
+```bash
+cpln secret create-dictionary --name my-aegra-agent-secrets \
+  --entry AEGRA_API_KEY="$(openssl rand -hex 32)"
+```
+
+```yaml
+aegra:
+  image: MY_AGENT_IMAGE         # the image value cpln image build printed
+agentSecrets:
+  secretName: my-aegra-agent-secrets
+  keys: [AEGRA_API_KEY]
+auth:
+  handlerConfigured: true       # the chart sets AUTH_TYPE=custom
+publicAccess:
+  enabled: true
+```
+
+The health endpoints (`/ready`, `/live`, `/health`), `/info` and `/docs` stay open; the API endpoints need the key. A JWT or OAuth handler works the same way: read the `authorization` header and verify the token (examples in the Aegra guide). A request without the key gets 401:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST PUBLIC_URL/assistants/search -H 'content-type: application/json' -d '{}'   # 401
+```
+
 ## Connecting
 
 | What | Address | Notes |
 |---|---|---|
 | Internal API | `http://RELEASE_NAME-aegra.GVC_NAME.cpln.local:2026` | Reachable per `internalAccess` |
 | From your machine | `cpln port-forward RELEASE_NAME-aegra 2026:2026 --gvc GVC_NAME`, then `http://localhost:2026` | Works with the public URL off |
-| Public URL | `status.canonicalEndpoint` of `cpln workload get RELEASE_NAME-aegra --gvc GVC_NAME -o yaml` | Only with `publicAccess.enabled: true`; has no authentication unless your image adds a handler |
+| Public URL | `status.canonicalEndpoint` of `cpln workload get RELEASE_NAME-aegra --gvc GVC_NAME -o yaml` | Only with `publicAccess.enabled: true`, which needs an image with an auth handler; send the key your handler checks |
 | API reference | `/docs` on any of the addresses above | Interactive OpenAPI page |
 
 Point the LangGraph SDK (`langgraph_sdk.get_client(url=...)`) at the URL and use the graph name as the assistant id.
+
+With the handler above, pass the key with the SDK: `get_client(url=PUBLIC_URL, api_key=KEY)` sends it as `X-Api-Key`.
 
 To check the server, forward the port and read its version:
 
@@ -287,13 +356,7 @@ curl http://localhost:2026/info
 
 ### Chat With an Agent in a Browser
 
-Aegra has no UI of its own. To chat with an agent, open the hosted [Agent Chat UI](https://agentchat.vercel.app) with your public URL and a graph name:
-
-```text
-https://agentchat.vercel.app/?apiUrl=PUBLIC_URL&assistantId=stress_test
-```
-
-The browser calls Aegra directly, so this needs `publicAccess.enabled: true`. Anyone with the public URL can call your agents unless your image adds an auth handler.
+Aegra has no UI of its own. To chat with an agent, open the hosted [Agent Chat UI](https://agentchat.vercel.app) and enter your public URL as the deployment URL, a graph name as the assistant ID, and your API key in the **LangSmith API Key** field. The UI sends the key as `X-Api-Key`, which the handler in [Authentication handler](#authentication-handler) checks. The browser calls Aegra directly, so this needs `publicAccess.enabled: true`.
 
 ## Operations
 
@@ -356,12 +419,12 @@ postgres:
 ```
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/aegra --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=pgvector/pgvector:0.8.7-pg18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/aegra --version 3.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=pgvector/pgvector:0.8.7-pg18
 ```
 
 **Move to PostgreSQL 19** (dump and restore into a new release in the same GVC; runs pause during the copy):
 
-1. Install 2.0.0 as a **new release** with the **same** database credentials secret (and the same agent, Langfuse and Redis secrets). Wait until `NEW_RELEASE-aegra` is ready: it creates an empty schema.
+1. Install the current version as a **new release** with the **same** database credentials secret (and the same agent, Langfuse and Redis secrets). Wait until `NEW_RELEASE-aegra` is ready: it creates an empty schema.
 2. Stop Aegra on both releases (the databases keep running):
 
    ```bash
@@ -383,7 +446,19 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/aegra --
 
 5. Uninstall the old release.
 
-**Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with, on the new `patroni-postgres:0.9` image; new HA releases start on PostgreSQL 18. To move an existing cluster to 18, follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. The second release there is a new Aegra 2.0.0 release with `postgresHA.enabled: true`, `postgres.enabled: false` and the same secrets; this chart names its database workloads `RELEASE_NAME-postgres-ha` and `RELEASE_NAME-postgres-ha-proxy`, so the commands apply as written. Stop both releases' `-aegra` workloads while the copy runs. The backup identity no longer carries `cpln-connector`; your bucket-scoped IAM policy needs no change.
+**Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with, on the new `patroni-postgres:0.9` image; new HA releases start on PostgreSQL 18. To move an existing cluster to 18, follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. The second release there is a new Aegra release of the current version with `postgresHA.enabled: true`, `postgres.enabled: false` and the same secrets; this chart names its database workloads `RELEASE_NAME-postgres-ha` and `RELEASE_NAME-postgres-ha-proxy`, so the commands apply as written. Stop both releases' `-aegra` workloads while the copy runs. The backup identity no longer carries `cpln-connector`; your bucket-scoped IAM policy needs no change.
+
+### Upgrading from 2.x
+
+Version 3.0.0 moves the default image from Aegra 0.11.0 to 0.13.3 and refuses `publicAccess.enabled: true` unless `auth.handlerConfigured` is also true. A release with public access off upgrades with the same values.
+
+- **Data:** the database schema is unchanged between 0.11.0 and 0.13.3; threads, runs, checkpoints and the store carry over.
+- **Your own image:** rebuild it `FROM upstreamyard/aegra:0.13.3`. From 0.12.0 an `AEGRA_CONFIG` that names a missing file stops Aegra from starting, and a handler that fails to load can no longer leave the server without auth.
+- **Your image has an auth handler** (`"auth"` in its `aegra.json`): add `auth.handlerConfigured: true` to your values. The chart then sets `AUTH_TYPE=custom`, and Aegra refuses to start if the handler is missing or does not load.
+- **It has none:** anyone with the URL can run your agents today, and a release with public access on is refused at render until you act (the running release keeps serving). Upgrade with `publicAccess.enabled: false` and reach Aegra with `cpln port-forward`, or add a handler first ([Authentication handler](#authentication-handler)). Turning public access off removes the public URL within a few minutes; clients that used it, such as a hosted Agent Chat UI, stop connecting.
+- `AUTH_TYPE` in `aegra.extraEnv` or `agentSecrets.keys` is refused; the chart sets it from `auth.handlerConfigured`.
+
+Upgrading from 2.0.0 also turns on daily snapshots of the PostgreSQL volumes (03:00 UTC, each kept 7 days), the bundled database and Redis restart one replica at a time, and in highly available mode the etcd volumes are snapshotted daily too. Set `postgres.volumeset.snapshots.schedule`, `postgresHA.volumeset.snapshots.schedule` or `postgresHA.etcd.volumeset.snapshots.schedule` to `""` to keep them off; the platform takes snapshots at most hourly, and a more frequent schedule is refused at render.
 
 ### Scaling and Availability
 
@@ -413,13 +488,13 @@ For near-zero-downtime upgrades and failover, set `aegra.replicas: 2` and enable
     Rotating a secret does not restart Aegra. Run `cpln workload force-redeployment RELEASE_NAME-aegra --gvc GVC_NAME`.
   </Accordion>
   <Accordion title="The chart refuses to render">
-    The template rejects `redis.mode` other than `dev`, `extraEnv` or `agentSecrets.keys` names that it sets itself (such as `DATABASE_URL`, `REDIS_URL`, `RUN_MIGRATIONS_ON_STARTUP`, `LANGFUSE_*` and `CPLN_*`), duplicate or invalid env names, `agentSecrets.keys` without `agentSecrets.secretName`, `aegra.replicas` above 10, `aegra.requestTimeoutSeconds` above 3600, and enabling both or neither database. The error names the offending value.
+    The template rejects `redis.mode` other than `dev`, `extraEnv` or `agentSecrets.keys` names that it sets itself (such as `DATABASE_URL`, `REDIS_URL`, `RUN_MIGRATIONS_ON_STARTUP`, `LANGFUSE_*` and `CPLN_*`), duplicate or invalid env names, `agentSecrets.keys` without `agentSecrets.secretName`, `publicAccess.enabled` without `auth.handlerConfigured`, `aegra.replicas` above 10, `aegra.requestTimeoutSeconds` above 3600, and enabling both or neither database. The error names the offending value.
   </Accordion>
 </AccordionGroup>
 
 ## Important Notes
 
-- Aegra has no authentication unless your image configures an auth handler in `aegra.json`. Keep `publicAccess` off without one: anyone with the URL could run your agents and read every thread.
+- Aegra has no authentication unless your image names an auth handler in `aegra.json`. The chart refuses `publicAccess` without `auth.handlerConfigured: true`; set it only when your image really has a handler, and check that an unauthenticated request gets 401 ([Authentication handler](#authentication-handler)).
 - Langfuse in another GVC: set that Langfuse release's `internalAccess` to `same-org`, or Aegra cannot reach it.
 - After rotating any secret the release uses, run `cpln workload force-redeployment RELEASE_NAME-aegra --gvc GVC_NAME`.
 - Firewall changes (`publicAccess`, `internalAccess`) take from 30 seconds to several minutes to take effect.

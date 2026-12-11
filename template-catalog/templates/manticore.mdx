@@ -20,7 +20,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-manticore` | Manticore `searchd` cluster (stateful, 3 replicas by default); each replica also runs an `agent` sidecar for local table operations | — |
 | Workload | `RELEASE_NAME-orchestrator-api` | REST API coordinating cluster-wide init, import, repair, backup and restore (standard, 2 replicas by default) | — |
 | Workload | `RELEASE_NAME-orchestrator-job` | Cron job that runs the configured `init`, `import`, `health` or `repair` action; ships suspended and is triggered on demand | — |
-| Workload | `RELEASE_NAME-ui` | Management dashboard (standard, 1 replica, internal-only by default) | — |
+| Workload | `RELEASE_NAME-ui` | Management dashboard (standard, 1 replica, internal-only unless you list IP ranges in `orchestrator.ui.publicAccess.allowedCIDRs`) | — |
 | Volume set | `RELEASE_NAME-manticore-vs` | Per-replica data volume for indexes and cluster state (200 GB by default) | — |
 | Volume set | `RELEASE_NAME-manticore-vs-shared` | Shared volume used to hand import artifacts from the job to the replicas (100 GB by default) | — |
 | Secrets | `RELEASE_NAME-manticore-config`, `RELEASE_NAME-manticore-schema`, `RELEASE_NAME-manticore-startup` | `searchd` base configuration, table schema registry, startup script | — |
@@ -29,7 +29,7 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-manticore-backup` | Cron job performing logical backups to a separate S3 bucket, with its own identity and policy | `orchestrator.backup.enabled: true` |
 | Workloads | `RELEASE_NAME-load-test`, `RELEASE_NAME-load-test-controller` | k6 load-test runner and the cron controller that scales it up and back to zero | `loadTest.enabled: true` |
 | Secret | `RELEASE_NAME-manticore-k6-script` | Generated k6 test script | `loadTest.enabled: true` |
-| Domain | your `domain.name` | Routes `/api/*` to the orchestrator API and everything else to the UI | `domain.enabled: true` |
+| Domain | your `domain.name` | Serves the management UI (and its `/api/*` proxy) on a hostname you own; answers only `orchestrator.ui.publicAccess.allowedCIDRs` | `domain.enabled: true` |
 
 ## Prerequisites
 
@@ -91,7 +91,7 @@ Install from the marketplace registry into your existing GVC, naming the agent-t
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/manticore \
-  --version 2.2.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set orchestrator.agent.tokenSecretName=SECRET_NAME \
   --set buckets.cloudAccountName=CLOUD_ACCOUNT_NAME \
   --set buckets.awsPolicyRefs[0]=POLICY_NAME \
@@ -212,7 +212,7 @@ tables:
 ```
 
 <Note>
-Multi-segment imports and `clusterMain: true` have not been verified at the shipped resource sizes. Treat them as untested rather than known-good, and validate per-replica row counts after an import if you rely on either.
+After a multi-segment or `clusterMain` import, validate per-replica row counts.
 </Note>
 
 ### Manticore
@@ -226,6 +226,9 @@ manticore:
     memory: 8Gi
   volumeset:
     capacity: 200                 # GB per replica
+    snapshots:
+      schedule: "0 3 * * *"  # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d     # how long each snapshot is kept
   sharedVolumeset:
     capacity: 100                 # GB shared across replicas and orchestrator
   autoscaling:
@@ -244,6 +247,8 @@ manticore:
       type: same-gvc              # Required for Galera replication — do not narrow
       workloads: []
 ```
+
+Each replica's data volume is snapshotted daily by default, so a lost volume comes back without a full re-import. The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule. The shared volume holds only import scratch files and is never snapshotted.
 
 ### Orchestrator
 
@@ -302,8 +307,9 @@ orchestrator:
     resources:
       cpu: 0.25
       memory: 0.25Gi
+    # The UI has NO login and attaches the admin token to every request: reaching it is full cluster admin.
     publicAccess:
-      enabled: false              # DANGER: the UI has no login of its own — see the warning below
+      allowedCIDRs: []            # IP ranges that may open the UI (e.g. 203.0.113.10/32); empty = internal-only. /0 is refused
     internalAccess:
       type: same-gvc              # same-gvc, same-org, workload-list, none
       workloads: []               # //gvc/{gvc}/workload/{name} links, used when type is workload-list
@@ -335,7 +341,17 @@ orchestrator:
 ```
 
 <Warning>
-**The management UI has no authentication of its own.** It holds the bearer token server-side and attaches it to every request it makes on a visitor's behalf, so anyone who can reach the UI holds full cluster admin — imports, restores and repairs included. The token protects the orchestrator API, not the UI. Keep `orchestrator.ui.publicAccess.enabled: false` and reach the UI from inside the GVC, or place your own authenticating proxy in front of it before exposing it by any route, including a custom domain.
+**The management UI has no authentication of its own.** It holds the bearer token server-side and attaches it to every request it makes on a visitor's behalf, so anyone who can reach the UI holds full cluster admin — imports, restores and repairs included. The token protects the orchestrator API, not the UI. With `orchestrator.ui.publicAccess.allowedCIDRs` empty (the default) the UI is internal-only; open it from your machine with `cpln port-forward RELEASE_NAME-ui 3000:3000 --gvc GVC_NAME`. To use it from a browser on its public endpoint, list only the address ranges you trust, such as your office or VPN egress address. Each entry needs a prefix length (for example `/32` for a single address):
+
+```yaml
+orchestrator:
+  ui:
+    publicAccess:
+      allowedCIDRs:
+        - 203.0.113.10/32
+```
+
+The list is the UI's only protection, so the chart refuses `0.0.0.0/0`, `::/0`, IPv4 ranges broader than `/8` and IPv6 ranges broader than `/32`. Addresses outside the list get a 403. Allow a few minutes for a change to reach the firewall.
 </Warning>
 
 ### Domain
@@ -347,7 +363,14 @@ domain:
   dnsMode: cname                  # cname (subdomains) or ns (zone delegation)
 ```
 
-When enabled, the domain routes `/api/*` to the orchestrator API (bearer token required) and everything else to the UI (no authentication — see the warning above).
+The domain sends every path to the management UI, which proxies `/api/*` to the orchestrator API inside the GVC with the agent token. It answers only addresses in `orchestrator.ui.publicAccess.allowedCIDRs`, so `domain.enabled: true` with an empty list is refused. It sets no CORS headers: the UI calls `/api` on its own origin. Other workloads in the GVC are not served on the domain.
+
+The chart creates the Control Plane domain, and the platform refuses it until DNS proves you own the name. In `cname` mode, add two records before you install:
+
+- a `TXT` record holding your org's `id` (shown by `cpln org get -o yaml`), named `_cpln-manticore.example.com` for `manticore.example.com`; skip it when the apex domain is already verified in your org;
+- a `CNAME` from `domain.name` to `GVC_ALIAS.cpln.app` (`cpln gvc get GVC_NAME -o yaml` shows the alias).
+
+See [Configure a domain](/guides/configure-domain) for both modes.
 
 ### Load Test
 
@@ -389,8 +412,8 @@ How to run a test and read its results is described under [Load Testing](#load-t
 | Manticore SQL | `RELEASE_NAME-manticore.GVC_NAME.cpln.local:9306` | MySQL protocol, no authentication — reachable only from inside the GVC |
 | Manticore HTTP | `RELEASE_NAME-manticore.GVC_NAME.cpln.local:9308` | JSON search API, no authentication — reachable only from inside the GVC |
 | Orchestrator API | `RELEASE_NAME-orchestrator-api.GVC_NAME.cpln.local:8080` | Requires `Authorization: Bearer TOKEN`; GVC-internal only |
-| Web UI | `RELEASE_NAME-ui.GVC_NAME.cpln.local:3000` | Internal-only by default. With `orchestrator.ui.publicAccess.enabled: true` it also gets a `*.cpln.app` endpoint, shown under `status.canonicalEndpoint` in `cpln workload get RELEASE_NAME-ui --gvc GVC_NAME -o yaml` |
-| Custom domain | `https://DOMAIN_NAME` | `/api/*` to the orchestrator API, everything else to the UI; only with `domain.enabled: true` |
+| Web UI | `RELEASE_NAME-ui.GVC_NAME.cpln.local:3000` | Internal-only by default; open it with `cpln port-forward RELEASE_NAME-ui 3000:3000 --gvc GVC_NAME`, then `http://localhost:3000`. With `orchestrator.ui.publicAccess.allowedCIDRs` set it also gets a `*.cpln.app` endpoint, shown under `status.canonicalEndpoint` in `cpln workload get RELEASE_NAME-ui --gvc GVC_NAME -o yaml`, reachable only from the listed ranges |
+| Custom domain | `https://DOMAIN_NAME` | The management UI, reachable only from `orchestrator.ui.publicAccess.allowedCIDRs`; only with `domain.enabled: true`. Scripts that call the API should use the internal orchestrator address with the token |
 
 The bearer token is the value you stored in the secret named by `orchestrator.agent.tokenSecretName`:
 
@@ -507,7 +530,7 @@ If the counts disagree, run a fresh `import` of the table from your source CSVs,
 | 2.0.1 and earlier | 2.1.0 and later |
 |---|---|
 | `orchestrator.agent.token` (a working value) | `orchestrator.agent.tokenSecretName` names a prerequisite opaque secret |
-| `orchestrator.ui.allowExternalAccess: true` | `orchestrator.ui.publicAccess.enabled: false` |
+| `orchestrator.ui.allowExternalAccess: true` | `orchestrator.ui.publicAccess.allowedCIDRs: []` |
 | UI internal scope hardcoded | `orchestrator.ui.internalAccess.type` (`same-gvc`) |
 | Policy granted `reveal` org-wide | Scoped to exactly four secrets |
 | Scheduled backup failed on every run | Backup works; restore via UI or API |
@@ -526,7 +549,7 @@ orchestrator.agent.tokenSecretName to its name instead.
     Generate a fresh token — do not carry the old one forward — and create the secret as shown in [Prerequisites](#prerequisites).
   </Step>
   <Step title="Replace the removed keys">
-    Delete `orchestrator.agent.token` and `orchestrator.ui.allowExternalAccess` from your values, then set `orchestrator.agent.tokenSecretName`. If you were relying on external UI access, decide deliberately whether to set `orchestrator.ui.publicAccess.enabled: true` — it publishes cluster admin.
+    Delete `orchestrator.agent.token` and `orchestrator.ui.allowExternalAccess` from your values, then set `orchestrator.agent.tokenSecretName`. If you were relying on external UI access, decide deliberately whether to list ranges under `orchestrator.ui.publicAccess.allowedCIDRs` — anyone inside them holds cluster admin.
   </Step>
   <Step title="Narrow the source-bucket policy">
     If you granted `s3:PutObject` or `s3:DeleteObject` on your source data bucket, reduce it to the read-only policy shown in [Prerequisites](#prerequisites).
@@ -550,6 +573,15 @@ The agent sidecar's resource block exposes both a reservation and a limit, so 2.
 ```text
 manticore: orchestrator.agent.resources.cpu was RENAMED to orchestrator.agent.resources.maxCpu.
 ```
+
+### Upgrading from 2.x
+
+Version 3.0.0 replaced the public switch on the management UI, which opened it to the whole internet, with an IP allowlist.
+
+- `orchestrator.ui.publicAccess.enabled` is no longer a setting. A values file that sets `publicAccess.enabled: true` is refused at render, before anything changes. Remove `enabled`, then either list the ranges that may open the UI under `orchestrator.ui.publicAccess.allowedCIDRs` (everyone else gets a 403) or leave the list empty and use `cpln port-forward`.
+- A custom domain needs a non-empty `allowedCIDRs`; `domain.enabled: true` with an empty list is refused.
+- The custom domain serves only the management UI. Every path, `/api/*` included, goes to the UI, which proxies API calls with the agent token, and workloads are not served at `<workload>.DOMAIN_NAME`. Scripts that called the API through the domain should call `RELEASE_NAME-orchestrator-api.GVC_NAME.cpln.local:8080` with the token from inside the GVC.
+- When upgrading from 2.2.0 or earlier, each replica's data volume starts being snapshotted daily (`manticore.volumeset.snapshots.schedule`). Set it to `""` to keep snapshots off.
 
 ### Scaling and Availability
 
@@ -616,7 +648,7 @@ The last lines are k6's end-of-test summary (`http_req_duration`, `http_req_fail
 ## Important Notes
 
 - Create the agent-token secret **before** installing; without it the deployment wedges silently and `status.versions[].message` is the only diagnostic.
-- Enabling `orchestrator.ui.publicAccess` or routing a domain to the UI puts an unauthenticated admin console on the public internet. Only do it behind your own authenticating proxy.
+- The UI has no login and acts with the admin token: list only trusted ranges in `orchestrator.ui.publicAccess.allowedCIDRs`, never a range shared with people who should not run imports, restores or repairs.
 - Keep `manticore.firewall.internalAccess.type` at `same-gvc`; Galera replication requires it and Manticore's 9306/9308 ports have no authentication.
 - Tables are empty until you run `init` followed by `import`; the install alone does not load data.
 - The source bucket only ever needs read access. Only the optional backup bucket needs write, and it has its own identity and policy.
