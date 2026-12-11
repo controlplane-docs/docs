@@ -1,7 +1,7 @@
 ---
 title: 'Elasticsearch'
 icon: /template-catalog/templates/icons/elasticsearch.png
-description: 'Deploy an Elasticsearch 8.17 cluster with Kibana (on by default) on Control Plane. A three-node stateful cluster by default (replica count must be odd), no authentication, with optional SLM snapshot backups to AWS S3 or GCS. Deploys into an existing GVC; a default install has no prerequisites.'
+description: 'Deploy an Elasticsearch 8.17 cluster with Kibana (on by default) on Control Plane. A three-node stateful cluster by default (odd replica count), security always on, optional SLM snapshot backups to AWS S3 or GCS. Deploys into an existing GVC; a credentials secret and a CA secret must exist first.'
 keywords: ['lucene', 'full-text search', 'indices', 'shards', 'master election', 'snapshot lifecycle management', 'disaster recovery', 'search engine', 'analytics', 'elastic stack', 'stateful workload', 'volume set', 'opensearch alternative', 'quartz cron']
 ---
 
@@ -9,7 +9,7 @@ keywords: ['lucene', 'full-text search', 'indices', 'shards', 'master election',
 
 Elasticsearch is a distributed search and analytics engine built on Apache Lucene. This template deploys an Elasticsearch 8.17.0 cluster whose nodes discover each other and elect a master automatically, a Kibana (on by default) workload for querying data and managing indices, and optional incremental snapshot backups to AWS S3 or GCS driven by Elasticsearch's built-in Snapshot Lifecycle Management (SLM).
 
-The cluster runs with X-Pack security disabled: there is no username, password or TLS anywhere in the template, and the only access control is the `internal_access` setting on each workload.
+Security is always on. Every request needs credentials (the `elastic` superuser, or a user or API key you create), Kibana logs in as `kibana_system`, and the nodes talk to each other over TLS on port 9300, each node signing its own transport certificate at start from a certificate authority you provide. Both the passwords and the CA come from secrets you create before installing, and no setting turns security off.
 
 <Note>
 **This template deploys into an existing [GVC](/reference/gvc) that you already have.** It does not create or manage a GVC. Every resource lands in the GVC you name at install time, so `cpln workload exec`, `cpln logs` and `cpln helm uninstall` all run against that GVC, and uninstalling the release never deletes it.
@@ -22,24 +22,60 @@ The cluster runs with X-Pack security disabled: there is no username, password o
 | Workload | `RELEASE_NAME-elasticsearch` | Elasticsearch nodes (stateful, `replicas` replicas, HTTP on 9200, transport on 9300) | — |
 | Workload | `RELEASE_NAME-kibana` | Kibana web UI (standard, 1 replica, port 5601) | `kibana.enabled: true` (default) |
 | Workload | `RELEASE_NAME-backup-setup` | Setup job that registers the snapshot repository and the SLM policy | `backup.enabled: true` |
-| Volume Set | `RELEASE_NAME-elasticsearch-vs` | One ext4 data volume per node, with 7-day volume snapshots and a final snapshot on deletion | — |
-| Secret | `RELEASE_NAME-elasticsearch-startup` | Node startup script that writes `elasticsearch.yml` | — |
-| Identity | `RELEASE_NAME-elasticsearch-identity` | Bound to every workload; carries the cloud account binding when backups are enabled | — |
-| Policy | `RELEASE_NAME-elasticsearch-policy` | Grants the identity `reveal` on the startup secret | — |
+| Volume Set | `RELEASE_NAME-elasticsearch-vs` | One ext4 data volume per node, with daily volume snapshots kept 7 days and a final snapshot on deletion | — |
+| Secret | `RELEASE_NAME-elasticsearch-startup` | Node startup script: signs the node's transport certificate, loads the `elastic` password and writes the security configuration | — |
+| Identity | `RELEASE_NAME-elasticsearch-identity` | Bound to the Elasticsearch nodes; carries the cloud account binding when backups are enabled | — |
+| Policy | `RELEASE_NAME-elasticsearch-policy` | Grants that identity `reveal` on the startup, credentials and CA secrets | — |
+| Identity | `RELEASE_NAME-elasticsearch-client-identity` | Bound to Kibana and the backup setup job | — |
+| Policy | `RELEASE_NAME-elasticsearch-client-policy` | Grants the client identity `reveal` on the credentials secret only, never on the CA key | — |
 
 ## Prerequisites
 
-None for a default install.
+Two **dictionary** secrets must exist **before** you install. If one is missing, the nodes never start and `cpln logs` shows nothing. Read the reason from `status.versions[].message`; the nodes recover on their own once the secret exists:
+
+```bash
+cpln workload get-deployments RELEASE_NAME-elasticsearch --gvc GVC_NAME -o yaml
+```
+
+<Steps>
+  <Step title="Create the credentials secret">
+    It holds the password of the `elastic` superuser and the password Kibana connects with (`kibana_system`, needed only with `kibana.enabled: true`). Use letters and digits only, at least 6 characters:
+
+    ```bash
+    cpln secret create-dictionary --name my-elasticsearch-credentials \
+      --entry password="$(openssl rand -hex 16)" \
+      --entry kibanaPassword="$(openssl rand -hex 16)"
+    ```
+
+    Set `security.credentialsSecretName` to its name. Read the `elastic` password back with `cpln secret reveal my-elasticsearch-credentials -o yaml`.
+  </Step>
+  <Step title="Create the certificate authority secret">
+    The nodes sign their transport certificates from a CA you provide, stored as a base64 PKCS#12 plus its passphrase:
+
+    ```bash
+    openssl req -x509 -newkey rsa:3072 -nodes -keyout ca.key -out ca.crt -days 3650 -subj "/CN=elasticsearch-ca" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    P="$(openssl rand -hex 16)"
+    openssl pkcs12 -export -inkey ca.key -in ca.crt -out ca.p12 -passout pass:"$P"
+    cpln secret create-dictionary --name my-elasticsearch-ca \
+      --entry keystore="$(base64 < ca.p12 | tr -d '\n')" --entry passphrase="$P"
+    ```
+
+    Set `security.caSecretName` to its name. Clients do not need `ca.crt`: the CA secures only node-to-node traffic. Store `ca.key` safely or delete it, because the secret holds the key. A CA made with `elasticsearch-certutil ca` works too, but only with a non-empty password (the `passphrase` key cannot be empty).
+  </Step>
+</Steps>
 
 Backups are optional and need a bucket and a Control Plane [cloud account](/guides/create-cloud-account) (plus an IAM policy on AWS) before they can be enabled. The per-provider steps are under [Backing Up](#backing-up).
 
 ## Installation
 
-A default install needs no `--set` values:
+Install into an existing GVC, naming the two secrets from the prerequisites. The chart refuses to render with either name empty:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/elasticsearch \
-  --version 1.0.1 --gvc GVC_NAME
+  --version 2.0.0 --gvc GVC_NAME \
+  --set security.credentialsSecretName=my-elasticsearch-credentials \
+  --set security.caSecretName=my-elasticsearch-ca
 ```
 
 To install with a different method, follow the instructions for your preferred tool:
@@ -103,9 +139,22 @@ volumeset:
     maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
-Each node gets its own volume of `volumeset.capacity` GiB. With autoscaling enabled, a volume grows by `scalingFactor` whenever its free space drops below `minFreePercentage`, up to `maxCapacity`.
+Each node gets its own volume of `volumeset.capacity` GiB. With autoscaling enabled, a volume grows by `scalingFactor` whenever its free space drops below `minFreePercentage`, up to `maxCapacity`. The snapshot schedule is a 5-field cron in UTC with a single fixed minute; the chart refuses a more frequent one at render. Uninstalling takes a final snapshot whatever the schedule.
+
+### Security
+
+```yaml
+security:
+  credentialsSecretName: my-elasticsearch-credentials # dictionary: password (the elastic superuser), kibanaPassword (kibana_system)
+  caSecretName: my-elasticsearch-ca # dictionary: keystore (base64 PKCS#12 with the CA certificate and key), passphrase
+```
+
+Both are the [prerequisite secrets](#prerequisites). Security cannot be turned off. The node identity can reveal the credentials and CA secrets; Kibana and the backup setup job use a separate identity that can reveal the credentials secret only.
 
 ### Multi-Zone
 
@@ -126,13 +175,15 @@ internal_access:
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
+This decides which workloads may reach port 9200. Every request there still needs credentials.
+
 | Type | Who can reach Elasticsearch |
 |---|---|
 | `same-gvc` | Every workload in the same GVC (default) |
 | `same-org` | Every workload in the org |
 | `workload-list` | Only the workloads listed under `workloads` |
 
-Because the cluster has no authentication, this is the only thing standing between a workload and full admin access to every index. With `workload-list`, remember to list the template's own consumers: `//gvc/GVC_NAME/workload/RELEASE_NAME-kibana` when Kibana is enabled, and `//gvc/GVC_NAME/workload/RELEASE_NAME-backup-setup` when backups are enabled — both reach Elasticsearch over this port.
+With `workload-list`, remember to list the template's own consumers: `//gvc/GVC_NAME/workload/RELEASE_NAME-kibana` when Kibana is enabled, and `//gvc/GVC_NAME/workload/RELEASE_NAME-backup-setup` when backups are enabled — both reach Elasticsearch over this port.
 
 ### Kibana
 
@@ -149,7 +200,7 @@ kibana:
       #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-Kibana connects to `RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9200` and has its own `kibana.internal_access` block with the same three options as Elasticsearch.
+Keep its image tag equal to the Elasticsearch tag. Kibana connects to `RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9200` as `kibana_system`, shows a login page, and has its own `kibana.internal_access` block with the same three options as Elasticsearch.
 
 ### Backup
 
@@ -193,18 +244,18 @@ Both workloads are reachable only from inside the GVC by default; external inbou
 
 | What | Address | Notes |
 |---|---|---|
-| Elasticsearch REST API (same GVC) | `http://RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9200` | Plain HTTP, no credentials |
-| Elasticsearch transport | `RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9300` | Node-to-node traffic only |
-| Kibana (same GVC) | `http://RELEASE_NAME-kibana.GVC_NAME.cpln.local:5601` | When `kibana.enabled: true` |
+| Elasticsearch REST API (same GVC) | `http://RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9200` | Plain HTTP inside the GVC; every request needs credentials, and a request without them gets `401` |
+| Elasticsearch transport | `RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9300` | Node-to-node traffic only, TLS |
+| Kibana (same GVC) | `http://RELEASE_NAME-kibana.GVC_NAME.cpln.local:5601` | When `kibana.enabled: true`; log in as `elastic` |
 | Public endpoint | None | Reach the UI and API with `cpln port-forward` |
-| Credentials | None | X-Pack security is disabled; `internal_access` is the only access control |
+| Credentials | user `elastic`, password = the `password` key of your credentials secret | For applications, create a user or API key with only the privileges they need (Kibana **Stack Management**, Users or API keys) instead of sharing `elastic` |
 
 Always use the fully qualified hostname; the bare workload name is not reliably resolvable.
 
-Check cluster health from inside an Elasticsearch container:
+Check cluster health from any workload that `internal_access` admits:
 
 ```bash
-cpln workload exec RELEASE_NAME-elasticsearch --gvc GVC_NAME --container elasticsearch -- curl -s 'http://localhost:9200/_cluster/health?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" "http://RELEASE_NAME-elasticsearch.GVC_NAME.cpln.local:9200/_cluster/health?pretty"
 ```
 
 Open Kibana or the REST API in a browser or local client:
@@ -214,7 +265,7 @@ cpln port-forward RELEASE_NAME-kibana 5601:5601 --gvc GVC_NAME
 # then open http://localhost:5601
 
 cpln port-forward RELEASE_NAME-elasticsearch 9200:9200 --gvc GVC_NAME
-# then curl http://localhost:9200
+# then curl -u "elastic:ELASTIC_PASSWORD" http://localhost:9200
 ```
 
 ## Operations
@@ -284,7 +335,7 @@ Enabling backups on a cluster that is already running can take several minutes t
 }
 ```
 
-    Set `backup.aws.policyName` to the policy's name. The template attaches it, together with the platform's `cpln-connector` policy, to the release identity.
+    Set `backup.aws.policyName` to the policy's name. The template attaches it, and nothing else, to the node identity.
   </Step>
 </Steps>
 
@@ -308,37 +359,37 @@ With a port-forward to Elasticsearch open (`cpln port-forward RELEASE_NAME-elast
 
 ```bash
 # Take a snapshot now using the SLM policy
-curl -X PUT 'http://localhost:9200/_slm/policy/automated-snapshots/_execute'
+curl -u "elastic:ELASTIC_PASSWORD" -X PUT 'http://localhost:9200/_slm/policy/automated-snapshots/_execute'
 
 # List every snapshot in the repository
-curl 'http://localhost:9200/_snapshot/backup-repo/_all?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_snapshot/backup-repo/_all?pretty'
 
 # Show snapshots currently in progress
-curl 'http://localhost:9200/_snapshot/backup-repo/_current?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_snapshot/backup-repo/_current?pretty'
 
 # Show the SLM policy and its last run
-curl 'http://localhost:9200/_slm/policy/automated-snapshots?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_slm/policy/automated-snapshots?pretty'
 ```
 
 ### Restoring a Backup
 
 <Note>
-The commands below follow the upstream Elasticsearch snapshot and restore API and use the repository name this template registers (`backup-repo`). They have **not** been exercised end to end against this template. Rehearse a restore on a non-production release before you depend on it.
+The commands below follow the upstream Elasticsearch snapshot and restore API and use the repository name this template registers (`backup-repo`). Restore your own indices by name or pattern, never `*`: every cluster already has its own system indices, and an open index cannot be restored over.
 </Note>
 
 All restores run through the REST API. Open a port-forward first (`cpln port-forward RELEASE_NAME-elasticsearch 9200:9200 --gvc GVC_NAME`), then list what is available:
 
 ```bash
-curl 'http://localhost:9200/_snapshot/backup-repo/_all?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_snapshot/backup-repo/_all?pretty'
 ```
 
-**Disaster recovery into a fresh cluster.** Install a new release with `backup.enabled: true` and the same bucket, prefix and provider as the lost cluster. The setup job registers the same repository, so the old snapshots become visible. Then restore everything except Elasticsearch's internal indices:
+**Disaster recovery into a fresh cluster.** Install a new release with `backup.enabled: true` and the same bucket, prefix and provider as the lost cluster. The setup job registers the same repository, so the old snapshots become visible. Then restore your indices:
 
 ```bash
-curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
+curl -u "elastic:ELASTIC_PASSWORD" -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
   -H 'Content-Type: application/json' \
   -d '{
-    "indices": ["*", "-.internal.*", "-.slo-observability.*.temp", "-.ds-ilm-history*"],
+    "indices": "INDEX_PATTERN",
     "ignore_unavailable": true,
     "include_global_state": false
   }'
@@ -347,9 +398,9 @@ curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore
 **Restoring an index that still exists.** Elasticsearch refuses to restore over an open index with the same name. Close it first, then restore:
 
 ```bash
-curl -X POST 'http://localhost:9200/MY_INDEX/_close'
+curl -u "elastic:ELASTIC_PASSWORD" -X POST 'http://localhost:9200/MY_INDEX/_close'
 
-curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
+curl -u "elastic:ELASTIC_PASSWORD" -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
   -H 'Content-Type: application/json' \
   -d '{
     "indices": "MY_INDEX",
@@ -361,7 +412,7 @@ curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore
 **Restoring specific indices** takes a comma-separated list with wildcards:
 
 ```bash
-curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
+curl -u "elastic:ELASTIC_PASSWORD" -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
   -H 'Content-Type: application/json' \
   -d '{
     "indices": "my-index,my-other-index-2026.05*",
@@ -373,15 +424,25 @@ curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore
 Monitor the restore until the cluster returns to green:
 
 ```bash
-curl 'http://localhost:9200/_cat/recovery?v&active_only=true'
-curl 'http://localhost:9200/_cluster/health?pretty'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_cat/recovery?v&active_only=true'
+curl -u "elastic:ELASTIC_PASSWORD" 'http://localhost:9200/_cluster/health?pretty'
 ```
 
 ### Upgrading from 1.0.0
 
-Version 1.0.1 removes the AWS managed policy `aws::ReadOnlyAccess` from the backup identity. That policy granted read access to **every bucket in your AWS account** and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your own bucket-scoped policy happened to omit. The identity now carries `cpln-connector` and your `backup.aws.policyName` policy only.
+From 1.0.1 the AWS backup identity no longer carries the AWS managed policy `aws::ReadOnlyAccess` (read access to every bucket in your AWS account); it carries only your `backup.aws.policyName` policy. Before upgrading an AWS-backed release, compare your IAM policy with the full action list under [Backing Up](#backing-up) and add anything missing. If it already matches, no action is needed. Releases without backups, and GCS-backed releases, are unaffected.
 
-Before upgrading an AWS-backed release, compare your IAM policy with the full action list under [Backing Up](#backing-up) and add anything missing. If it already matches, no action is needed. Releases without backups, and GCS-backed releases, are unaffected.
+### Upgrading from 1.x
+
+2.0.0 turns security on, so every client changes:
+
+1. Create both [prerequisite secrets](#prerequisites) **before** you upgrade, and set `security.credentialsSecretName` and `security.caSecretName`. If they are missing, the rollout pauses and nothing restarts: the old cluster keeps serving, and the switch, with its outage, starts by itself a few minutes after both secrets exist.
+2. Give every client credentials (the `elastic` user, or a user or API key you create once the cluster is up). From the upgrade on, a request without credentials gets `401`, and Kibana shows a login page.
+3. Upgrade. Nodes with TLS transport and nodes without it cannot talk to each other, so switching is a full-cluster restart: the nodes restart one at a time, and the cluster accepts no reads or writes from the moment too few old nodes are left to hold the quorum until enough new nodes have joined. Your indices and Kibana saved objects are kept.
+4. If you cannot accept that outage, take a snapshot, install 2.0.0 as a new release, and [restore](#restoring-a-backup) your indices into it instead.
+5. Upgrading from 1.0.1 or earlier also turns on daily volume snapshots. Set `volumeset.snapshots.schedule: ""` to keep them off.
+
+If a node or Kibana is still waiting a few minutes after the upgrade with a message that its identity may not reveal a secret, run `cpln workload force-redeployment WORKLOAD_NAME --gvc GVC_NAME`: new grants can take a few minutes to apply.
 
 ### Scaling and Availability
 
@@ -418,7 +479,7 @@ Changing `replicas`, `jvmHeap`, `resources` or `image` restarts the Elasticsearc
     **Fix:** Either close or delete the existing index before restoring, or restore under a new name:
 
 ```bash
-curl -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
+curl -u "elastic:ELASTIC_PASSWORD" -X POST 'http://localhost:9200/_snapshot/backup-repo/SNAPSHOT_NAME/_restore' \
   -H 'Content-Type: application/json' \
   -d '{
     "indices": "MY_INDEX",
@@ -451,7 +512,9 @@ cpln workload get-deployments RELEASE_NAME-elasticsearch --gvc GVC_NAME -o yaml
 ## Important Notes
 
 - **Never turn `multiZone.enabled` off once it has been on.** Each replica's volume stays in the zone it was created in, so with multi-zone off a replica whose volume is in another zone cannot be scheduled and the rollout stops at it. Turning it on later is safe. `cpln helm upgrade` does not reuse earlier values, so keep the setting in your values file on every upgrade. To recover, upgrade again with it on, then force a redeployment of the affected workload.
-- **There is no authentication.** X-Pack security is disabled, so anything `internal_access` admits has full admin access to every index. Keep `internal_access` as narrow as your deployment allows.
+- **Both prerequisite secrets must exist before install.** A missing one leaves the nodes waiting with nothing in the logs; `cpln workload get-deployments RELEASE_NAME-elasticsearch --gvc GVC_NAME -o yaml` names it.
+- **The `elastic` and `kibana_system` passwords come from the credentials secret at every node start.** Do not change either through Kibana or the API: the secret then no longer applies, and Kibana, the backup setup job and node shutdowns stop authenticating. To rotate, update the secret, then run `cpln workload force-redeployment` on `RELEASE_NAME-elasticsearch` and `RELEASE_NAME-kibana`.
+- **Changing the CA restarts the whole cluster.** Old and new certificates do not trust each other, so after `cpln workload force-redeployment RELEASE_NAME-elasticsearch` the cluster accepts no reads or writes from when too few old-CA nodes are left to hold the quorum until enough new-CA nodes have joined.
 - **`replicas` must be odd** (1, 3, 5, …) or the chart refuses to render; an even count cannot hold a master quorum.
 - **`jvmHeap` does not follow `resources.maxMemory`.** Raising the memory limit does not raise the heap; setting the heap above about half the limit gets the node OOM-killed.
 - **Snapshot before scaling down.** Elasticsearch does not evacuate shards from nodes that are about to be removed.
