@@ -62,7 +62,7 @@ Install with the secret name from the prerequisite step; every other value has a
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/meilisearch \
-  --version 1.0.0 --gvc GVC_NAME \
+  --version 1.1.0 --gvc GVC_NAME \
   --set auth.secretName=SECRET_NAME
 ```
 
@@ -95,10 +95,10 @@ Install the template using your preferred method:
 ### Image
 
 ```yaml
-image: getmeili/meilisearch:v1.52.0
+image: getmeili/meilisearch:v1.60.1
 ```
 
-Pin a concrete tag. Raising it on a populated volume requires the procedure in [Upgrading Meilisearch](#upgrading-meilisearch).
+Pin a concrete tag. Raising it on a populated volume migrates the database in place on the first start; read [Upgrading Meilisearch](#upgrading-meilisearch) and snapshot the volume first.
 
 ### Resources
 
@@ -145,7 +145,6 @@ server:
   logLevel: INFO             # ERROR | WARN | INFO | DEBUG | TRACE
   maxPayloadSize: "100 MB"   # largest accepted request body; a bigger import is rejected with HTTP 413
   telemetry: false           # true = send anonymous usage data upstream
-  upgradeDb: false           # true for ONE deploy when moving to a newer image tag, then set back to false
 ```
 
 <Note>
@@ -281,11 +280,11 @@ Two different things are called "snapshots" here, and they do different jobs:
 | `backup` | Platform volume snapshots — crash-consistent copies of the whole `/meili_data` volume | Platform snapshot store, kept for `backup.retention` | On, daily |
 | `snapshots` | Meilisearch's own `.snapshot` file — an application-consistent copy of the database | `/meili_data/snapshots` on the same volume; only the newest is kept | Off |
 
-List the platform snapshots the volume set holds, or take one on demand before a risky change:
+List the platform snapshots the volume set holds, or take one on demand before a risky change such as an image upgrade:
 
 ```bash
 cpln volumeset snapshot get RELEASE_NAME-meilisearch-data --gvc GVC_NAME
-cpln volumeset snapshot create RELEASE_NAME-meilisearch-data --gvc GVC_NAME --snapshot-name pre-upgrade
+cpln volumeset snapshot create RELEASE_NAME-meilisearch-data --gvc GVC_NAME --snapshot-name NAME
 ```
 
 Meilisearch can also write its own backups on demand, with or without the schedule enabled. Both are asynchronous tasks you can follow on `/tasks`:
@@ -301,29 +300,33 @@ A Meilisearch snapshot is version-locked and a dump is not, so a dump is the rig
 
 ### Restoring a Backup
 
-<Warning>
-**No restore path for this template has been verified.** Meilisearch imports a `.snapshot` or `.dump` file only at launch, through the `--import-snapshot` / `--import-dump` flags, and the chart exposes no values key that sets them. The platform's volume-snapshot restore has also not been exercised against this template.
-</Warning>
+Restore the whole `/meili_data` volume from a platform snapshot. The workload restarts by itself onto the restored volume, and everything written after the snapshot is gone:
 
-What the chart does make true: the index, Meilisearch snapshots and dumps all live on the `RELEASE_NAME-meilisearch-data` volume set, which the platform snapshots on `backup.schedule` and on delete. Recovering from one of those snapshots therefore means restoring the volume set rather than anything inside Meilisearch — consult the [volume set reference](/reference/volumeset) for the platform's restore procedure. Test any procedure on a disposable release before relying on it.
+```bash
+cpln volumeset snapshot restore RELEASE_NAME-meilisearch-data --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME --location LOCATION --volume-index 0
+```
+
+The chart exposes no values key for importing a Meilisearch `.snapshot` or `.dump` file, which Meilisearch loads only at launch through `--import-snapshot` and `--import-dump`. To move a dump into another server, import it there.
 
 ### Upgrading Meilisearch
 
-Meilisearch refuses to open a database written by an older version, so raising `image` on a populated volume fails by design until you ask for the migration. The chart's `server.upgradeDb` sets `MEILI_UPGRADE_DB`, the upstream in-place upgrade flag.
+Meilisearch refuses to open a database written by an older version unless it is started with `MEILI_UPGRADE_DB=true`. The template always sets it, so raising `image` (or upgrading the template) migrates the database in place on the first start. The migration appears as an `upgradeDatabase` task under `GET /tasks`, and it is a no-op on a database that is already current.
 
-<Steps>
-  <Step title="Confirm a recent backup exists">
-    The migration is not atomic. List the volume set's snapshots (see [Backing Up](#backing-up)) and take a Meilisearch dump as a portable fallback.
-  </Step>
-  <Step title="Deploy the new image with the migration flag">
-    Set `image` to the new tag **and** `server.upgradeDb: true` in the same `helm upgrade`. The database is upgraded on startup.
-  </Step>
-  <Step title="Turn the flag back off">
-    Once the workload is ready on the new tag, set `server.upgradeDb: false` and upgrade again so the migration flag is not left permanently on.
-  </Step>
-</Steps>
+The migration is not atomic and the older image cannot open the migrated database, so snapshot the volume first (see [Backing Up](#backing-up)) and wait until the snapshot shows `Completed`:
 
-If you raise the image tag *without* the flag, the new container exits with `Your database version (X) is incompatible with your current engine version (Y).` and restarts in a loop. The previous, working version keeps serving for a while before the deployment goes not-ready, so a forgotten flag looks fine at first — check `cpln workload get-deployments RELEASE_NAME-meilisearch --gvc GVC_NAME -o yaml`, not just the first minute.
+```bash
+cpln volumeset snapshot create RELEASE_NAME-meilisearch-data --gvc GVC_NAME --snapshot-name NAME
+```
+
+```bash
+cpln volumeset snapshot get RELEASE_NAME-meilisearch-data --gvc GVC_NAME
+```
+
+A large index can take longer to migrate than the workload's startup window allows; check `cpln workload get-deployments RELEASE_NAME-meilisearch --gvc GVC_NAME -o yaml` until the workload is ready.
+
+### Upgrading from 1.0.0
+
+Version 1.1.0 moves the image from Meilisearch v1.52.0 to v1.60.1 and migrates the database in place on the first start, with no setting to change. `server.upgradeDb` no longer exists and an old value in your values is ignored. Snapshot the volume set first as described in [Upgrading Meilisearch](#upgrading-meilisearch). If your values pin `image`, set it to `getmeili/meilisearch:v1.60.1`, or the upgrade keeps running v1.52.0.
 
 ### Scaling and Availability
 
@@ -331,7 +334,7 @@ The template runs exactly one replica, and there is no `replicas` knob. Replicat
 
 Consequences to plan around:
 
-- A `helm upgrade` or restart is a real outage of the search endpoint, and it begins some time *after* the command returns. Have your application fall back to a database query while search is unavailable.
+- A `helm upgrade` or restart is a real outage of the search endpoint, and it begins some time after the command returns. Have your application fall back to a database query while search is unavailable.
 - An abrupt replica loss recovers on its own with data intact; the volume reattaches to the rescheduled replica.
 - Scale vertically: raise `resources.maxMemory` (which also raises the indexing budget) and `volumeset.capacity`.
 
@@ -355,9 +358,9 @@ Consequences to plan around:
     **Fix:** replace the secret's value with a longer key (`openssl rand -hex 32` produces 64 characters) and force a redeployment. Every derived API key changes with it.
   </Accordion>
   <Accordion title="Container restarts with: Your database version (X) is incompatible with your current engine version (Y)">
-    **Cause:** the image tag was raised on a populated volume without `server.upgradeDb: true`.
+    **Cause:** an image older than the data on the volume was started, for example after pinning `image` to a tag older than the one that last ran. The migration only moves forward.
 
-    **Fix:** follow [Upgrading Meilisearch](#upgrading-meilisearch) — redeploy with the same new tag and `server.upgradeDb: true`, then set it back to `false`.
+    **Fix:** set `image` to the tag that last ran or a newer one. To go back to an older image, restore a volume snapshot taken before the upgrade (see [Restoring a Backup](#restoring-a-backup)).
   </Accordion>
   <Accordion title="Import rejected with HTTP 413 payload_too_large">
     **Cause:** the request body is larger than `server.maxPayloadSize` (default `100 MB`). Nothing from that request is written.
@@ -386,7 +389,7 @@ Consequences to plan around:
 - **Create the master-key secret before installing**, and confirm it exists with `cpln secret reveal SECRET_NAME -o yaml`; without it the deployment wedges silently.
 - **Rotating the master key changes every derived API key** and requires a forced redeployment to take effect — treat it as write-once.
 - **Never hand the master key to a browser**; use the Default Search API Key for front-ends.
-- **Set `server.upgradeDb: true` for exactly one deploy when raising the image tag**, then set it back to `false`. Confirm a backup first; the migration is not atomic.
+- **Snapshot the volume set before raising the image tag.** A newer image migrates the database in place on its first start; the migration is not atomic and there is no way back to the older image.
 - **Size indexing with `resources.maxMemory`** — the indexing budget is a percentage of it and has no absolute override.
 - **Batch large imports** below `server.maxPayloadSize`; an oversized body is rejected with HTTP 413 and nothing is written.
 - **Install into a single-location GVC**; each location gets its own volume and its own diverging index.
