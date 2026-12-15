@@ -116,7 +116,7 @@ Once all three secrets exist, install from the marketplace registry with the thr
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/n8n \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set encryptionKey.secretName=ENCRYPTION_KEY_SECRET_NAME \
   --set owner.secretName=OWNER_SECRET_NAME \
   --set postgresHA.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
@@ -222,6 +222,8 @@ postgresHA: # set postgresHA.enabled: false and postgres.enabled: true for a lig
 postgres:
   enabled: false
   image: postgres:19 # a release from an earlier version of this chart keeps postgres:18 (see Upgrading From 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-n8n-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   volumeset:
@@ -569,16 +571,49 @@ ALTER EXTENSION vector UPDATE;
 
 To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new n8n release (same three prerequisite secrets) in place of the second database release, and both n8n workloads stopped during the copy.
 
-**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
+**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and an image change alone never converts it: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/n8n \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/n8n \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18.** Upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/n8n --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/n8n --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (n8n gets a new endpoint; the editor and webhooks are down during the copy):
@@ -702,7 +737,7 @@ pctl N reinit RELEASE_NAME RELEASE_NAME-postgres-ha-N --force
 
 ## Important Notes
 
-- **A single-instance release from 1.x needs `postgres.image: postgres:18` in its values on every upgrade,** or the database refuses to start and leaves the data untouched. An existing HA cluster keeps PostgreSQL 17 with no action; new databases start on 18 (HA) and 19 (single-instance). See [Upgrading From 1.x](#upgrading-from-1-x).
+- **A single-instance release from 1.x needs `postgres.image: postgres:18` in its values on every upgrade,** or the database refuses to start and leaves the data untouched. An existing HA cluster keeps PostgreSQL 17 with no action; new databases start on 18 (HA) and 19 (single-instance). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place. See [Upgrading From 1.x](#upgrading-from-1-x).
 - **Back up the encryption key secret before installing** — it cannot be rotated; losing or changing it makes every stored credential undecryptable and n8n fails to start on a mismatch.
 - **Create all three prerequisite secrets before installing** — a missing one wedges the deployment with no log output; `cpln workload get-deployments RELEASE_NAME-n8n --gvc GVC_NAME -o yaml` is the one command that names it.
 - **The owner secret is the login at every restart** — change the password through the secret plus a forced redeployment, never from inside n8n, and when upgrading hash the password you use today.

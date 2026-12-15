@@ -101,7 +101,7 @@ Install from the marketplace registry, naming your three secrets and the one loc
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nextcloud \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set location=LOCATION_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
@@ -222,6 +222,8 @@ internalAccess:
 postgres:
   enabled: true
   image: postgres:18                # Nextcloud 34 suggests PostgreSQL 14-18; 19 runs but its admin overview warns (Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     # REQUIRED — MUST EXIST BEFORE INSTALL, or the deployment WEDGES silently. A `dictionary` with the
     # keys username, password, database (see README Prerequisites).
@@ -442,7 +444,40 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --s
 
 Nextcloud 34 suggests PostgreSQL 14 to 18. PostgreSQL 19 runs, and Nextcloud's admin overview then lists a database-version warning that 19 is outside that range.
 
-The move is side by side. Nextcloud keeps state in two places: the database, and the volume's `config/` (`config.php` with the `instanceid`, `passwordsalt` and `secret` that app passwords and stored credentials depend on), `custom_apps/` and `data/`. Both move together. Nextcloud gets a new endpoint and answers 503 (maintenance mode) during the copy.
+**Move in place (recommended).** The release, endpoint and credentials stay the same, and Nextcloud reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Set `postgres.image` to `postgres:19` for the upgrade and keep it in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nextcloud \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true --set postgres.image=postgres:19
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/nextcloud \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false --set postgres.image=postgres:19
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
+**Or move side by side.** Nextcloud keeps state in two places: the database, and the volume's `config/` (`config.php` with the `instanceid`, `passwordsalt` and `secret` that app passwords and stored credentials depend on), `custom_apps/` and `data/`. Both move together. Nextcloud gets a new endpoint and answers 503 (maintenance mode) during the copy.
 
 1. Install this version as a NEW release in the same GVC with `postgres.image: postgres:19`, the same `location`, the same secrets (`admin.secretName`, `postgres.config.credentialsSecretName`, the Redis password) and a `volumeset.capacity` that holds the old volume. With `storage.type: s3`, install the new release with `storage.type: local` for now: its own first install writes objects named by file ID, and a fresh database's file IDs would overwrite your files in the bucket. Wait until `NEW_RELEASE-nextcloud` is ready (do not sign in), then stop its cron worker:
 
@@ -497,7 +532,7 @@ The move is side by side. Nextcloud keeps state in two places: the database, and
      setpriv --reuid=33 --regid=33 --init-groups php /var/www/html/occ maintenance:mode --off
    ```
 
-   With `storage.type: local`, run `cpln workload force-redeployment NEW_RELEASE-nextcloud --gvc GVC_NAME`. With `storage.type: s3`, run `cpln helm upgrade NEW_RELEASE oci://ghcr.io/controlplane-com/templates/nextcloud --version 2.0.0 --gvc GVC_NAME -f my-values.yaml` with the old release's `storage` values: the copied `config/` names your bucket, so the boot check accepts it. Then start the cron worker: `cpln workload start NEW_RELEASE-nextcloud-cron --gvc GVC_NAME`.
+   With `storage.type: local`, run `cpln workload force-redeployment NEW_RELEASE-nextcloud --gvc GVC_NAME`. With `storage.type: s3`, run `cpln helm upgrade NEW_RELEASE oci://ghcr.io/controlplane-com/templates/nextcloud --version 3.1.0 --gvc GVC_NAME -f my-values.yaml` with the old release's `storage` values: the copied `config/` names your bucket, so the boot check accepts it. Then start the cron worker: `cpln workload start NEW_RELEASE-nextcloud-cron --gvc GVC_NAME`.
 
 6. Sign in with your existing account (browser sessions start over), check your files and shares, point your sync clients at the new address (or move your custom domain and `nextcloud.publicUrl`), then uninstall the old release. Your S3 bucket is not part of either release and is kept.
 
@@ -550,7 +585,7 @@ cpln workload force-redeployment RELEASE_NAME-nextcloud-cron --gvc GVC_NAME
 
 ## Important Notes
 
-- **The single-instance database stays on PostgreSQL 18** (Nextcloud 34 suggests 14 to 18), so a 1.x release upgrades with no action. Keep `postgres.image` at the installed major: another major refuses to start (data untouched). Moving to PostgreSQL 19 is optional, a dump and restore into a new release plus a copy of the volume, after which the admin overview warns about the database version. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **The single-instance database stays on PostgreSQL 18** (Nextcloud 34 suggests 14 to 18), so a 1.x release upgrades with no action. Keep `postgres.image` at the installed major: another major refuses to start (data untouched). Moving to PostgreSQL 19 is optional: turn on `postgres.majorUpgrade.enabled` for one upgrade to convert in place, or copy into a new release; afterwards the admin overview warns about the database version. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Copy `config/config.php` somewhere safe after the first install.** It holds the instance `secret`, `passwordsalt` and `instanceid`, which are on the volume only: a database backup cannot fully restore Nextcloud without them. It also holds the Redis password (and S3 keys, if set), so store it as a secret: `cpln workload exec RELEASE_NAME-nextcloud --gvc GVC_NAME --container nextcloud -- cat /srv/nextcloud/config/config.php > config.php`. The database password is never written to it.
 - **The volume is not snapshotted and is deleted on uninstall,** with every file when `storage.type` is `local`. Use `storage.type: s3` for files that must outlive the release.
 - **`storage.type` and `storage.s3.bucket` are fixed at install.** Nextcloud cannot move files between them.

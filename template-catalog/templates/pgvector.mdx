@@ -26,7 +26,7 @@ This is a single server, not a cluster — there is no replication or failover. 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
 | Workload | `RELEASE_NAME-pgvector` | PostgreSQL 19 with pgvector 0.8.7 (stateful, 1 replica, TCP `5432`) | — |
-| Volume Set | `RELEASE_NAME-pgvector-vs` | `PGDATA` on an `ext4` general-purpose SSD volume; a final snapshot is kept for 7 days when the volume is deleted | — |
+| Volume Set | `RELEASE_NAME-pgvector-vs` | `PGDATA` on an `ext4` general-purpose SSD volume; snapshotted daily and kept 7 days by default, plus a final snapshot when the volume is deleted | — |
 | Secret | `RELEASE_NAME-pgvector-init` | First-boot SQL mounted at `/docker-entrypoint-initdb.d/00-pgvector.sql`; holds the `CREATE EXTENSION` statements and no credentials | — |
 | Identity | `RELEASE_NAME-pgvector-identity` | Shared by the database, pooler and backup workloads; carries the cloud account binding when backups use AWS or GCP | — |
 | Policy | `RELEASE_NAME-pgvector-policy` | Grants the identity `reveal` on your credentials secret, the first-boot SQL secret and, for MinIO backups, the MinIO credentials secret — nothing else | — |
@@ -75,7 +75,7 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgvector \
-  --version 2.0.1 --gvc GVC_NAME \
+  --version 2.2.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=SECRET_NAME
 ```
 
@@ -119,7 +119,7 @@ resources:
   maxMemory: 2048Mi # HNSW index builds are far faster when the graph fits in memory
 ```
 
-A start-up guard runs before PostgreSQL. It compares the major version of the data directory with the image's major and, on a mismatch, does not start PostgreSQL and changes nothing on the volume. An image change therefore never converts data; see [Upgrading From 1.x](#upgrading-from-1-x).
+A start-up guard runs before PostgreSQL. It compares the major version of the data directory with the image's major and, on a mismatch, does not start PostgreSQL and changes nothing on the volume. An image change therefore never converts data; the in-place major upgrade does. See [Upgrading From 1.x](#upgrading-from-1-x).
 
 <Note>
 On a stateful workload the ratio of `maxCpu` to `minCpu` may not exceed 4:1. Raising `maxCpu` without raising `minCpu` can cross that limit and is rejected when the workload is applied.
@@ -154,6 +154,20 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 </Warning>
 
+### In-place Major Upgrade
+
+```yaml
+# In-place upgrade of an older data directory (PostgreSQL 18 or earlier) to PostgreSQL 19 (README, "Upgrading
+# from 1.x"). true: the server runs the pgautoupgrade image, which converts the data in place and then serves it;
+# pgvector for both majors is installed at start, at the version of `image`. Set it back to false once the logs
+# show "Upgrade to PostgreSQL 19 complete"; the server then runs `image`.
+majorUpgrade:
+  enabled: false
+  image: pgautoupgrade/pgautoupgrade:19.0-trixie
+```
+
+Turn `majorUpgrade.enabled` on for one upgrade only, to convert an existing PostgreSQL 18 or older data directory. Steps are in [Upgrading From 1.x](#upgrading-from-1-x).
+
 ### Storage
 
 ```yaml
@@ -164,7 +178,12 @@ volumeset:
     maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule.
 
 ### Internal Access
 
@@ -532,7 +551,52 @@ Version `1.0.1` moves to pgvector 0.8.7, which fixes CVE-2026-103484: in 0.8.6 a
 
 ### Upgrading From 1.x
 
-New installs of 2.0.0 run PostgreSQL 19. A 1.x release's data directory is PostgreSQL 18, and a PostgreSQL data directory only starts under the major version that created it. If a PostgreSQL 19 image meets an 18 data directory, the container does not start PostgreSQL and changes nothing on the volume: the replica stays not ready, and the logs repeat a `[pg-guard] REFUSING TO START` message with the exact fix.
+New installs run PostgreSQL 19. A 1.x release's data directory is PostgreSQL 18, and a PostgreSQL data directory only starts under the major version that created it. If a PostgreSQL 19 image meets an 18 data directory, the container does not start PostgreSQL and changes nothing on the volume: the replica stays not ready, and the logs repeat a `[pg-guard] REFUSING TO START` message with the exact fix.
+
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same and clients are unchanged. The database is down while the data is converted.
+
+<Steps>
+  <Step title="Take a backup">
+    Enable the [backup job](#backing-up) and run it, or check that the latest volume snapshot is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on and the PostgreSQL 19 image">
+    The server starts on the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image, installs pgvector for PostgreSQL 18 and 19 at the version of `image`, runs `pg_upgrade --link` on the volume, and then serves the converted data on PostgreSQL 19. It needs outbound HTTPS to `apt.postgresql.org` and `deb.debian.org` to install pgvector.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgvector \
+      --version 2.2.0 --gvc GVC_NAME \
+      -f my-values.yaml --set majorUpgrade.enabled=true --set image=pgvector/pgvector:0.8.7-pg19
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-pgvector"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    Upgrade again with `majorUpgrade.enabled: false` and `image: pgvector/pgvector:0.8.7-pg19`. Keep the upgrade off in your values from then on.
+  </Step>
+</Steps>
+
+The conversion keeps vector and other indexes as they are (no reindex or rebuild) and refreshes the planner statistics of every database before the server accepts connections. While it runs the replica reports ready, so the platform does not restart it part-way. Until the last step the server logs a collation version warning, because the upgrade image is a newer Debian release than `image`.
+
+**If the upgrade is interrupted** before the conversion finished (the server restarted part-way, or `pg_upgrade` stopped on something it cannot convert), the server does not start again on its own. The logs repeat `[pg-upgrade] HOLDING`, and the original PostgreSQL 18 files are in `PGDATA/old`. Read why it stopped, turn the upgrade off with the image on 18, then put the files back. Turn the upgrade off first: while it is on, a restart runs the conversion again.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-pgvector"} |= "pg_upgrade"' --since 1h
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgvector \
+  --version 2.2.0 --gvc GVC_NAME \
+  -f my-values.yaml --set majorUpgrade.enabled=false --set image=pgvector/pgvector:0.8.7-pg18
+```
+
+The server now holds with `[pg-guard] HOLDING` until the files are back. Restore them; it starts on PostgreSQL 18 by itself within a few seconds of the lock file going away:
+
+```bash
+cpln workload exec RELEASE_NAME-pgvector --gvc GVC_NAME --container pgvector -- bash -c \
+  'cd "$PGDATA" && rm -rf new && mv old/* . && rmdir old && { [ ! -f global/pg_control.old ] || mv global/pg_control.old global/pg_control; } && rm -f upgrade_in_progress.lock && cat PG_VERSION'
+```
+
+Fix the cause the logs named, then run the in-place upgrade again. A `[pg-upgrade] HOLDING: could not install pgvector` message stops before anything on the volume changes: allow the outbound traffic and upgrade again. An upgrade interrupted after the conversion finished needs nothing: the next start clears its lock and serves the PostgreSQL 19 data.
 
 **Stay on PostgreSQL 18 with this chart.** Pin the image, and keep the pin in your values file for every later upgrade — `cpln helm upgrade` does not reuse the release's values:
 
@@ -544,10 +608,10 @@ If an upgrade ran without the pin and the server refuses to start, run the same 
 
 A 1.0.0 release that pinned `pgvector/pgvector:0.8.6-pg18` must move to `0.8.7-pg18`: the chart refuses an official pgvector tag older than 0.8.7 (CVE-2026-103484). See [Upgrading From 1.0.0](#upgrading-from-1-0-0).
 
-**Move to PostgreSQL 19 with a dump and restore into a new release.**
+**Move to PostgreSQL 19 with a dump and restore into a new release** when you want clients on a new endpoint or a side-by-side copy.
 
 <Steps>
-  <Step title="Install 2.0.0 as a new release">
+  <Step title="Install 2.2.0 as a new release">
     Install in the same GVC with the **same credentials secret** and the same `config.extraExtensions`. The dump carries each role's password hash, so a different secret would no longer match.
   </Step>
   <Step title="Stop writes to the old release">
@@ -566,7 +630,7 @@ A 1.0.0 release that pinned `pgvector/pgvector:0.8.6-pg18` must move to `0.8.7-p
   </Step>
 </Steps>
 
-**To keep the release name**, take a backup with the backup job, uninstall the release, install 2.0.0 under the same name, and follow [Restoring a Backup](#restoring-a-backup). Clients are unchanged, and the database is down from the uninstall until the restore finishes.
+**To keep the release name**, take a backup with the backup job, uninstall the release, install 2.2.0 under the same name, and follow [Restoring a Backup](#restoring-a-backup). Clients are unchanged, and the database is down from the uninstall until the restore finishes.
 
 ### Scaling and Availability
 
@@ -654,7 +718,8 @@ A 1.0.0 release that pinned `pgvector/pgvector:0.8.6-pg18` must move to `0.8.7-p
 - **Do not scale the server past one replica.** It is a single instance on a single volume, not a replicated cluster.
 - **Every `cpln helm upgrade` restarts the server.** Treat each one as a short planned write outage.
 - **Restore with a `psql` at least as new as the backup image** (19 for the default), into a server that carries pgvector. An older client prints `invalid command \unrestrict` against a newer dump, and a stock `postgres` image fails on the dump's `CREATE EXTENSION` line.
-- **A 1.x release must pin `image: pgvector/pgvector:0.8.7-pg18` on upgrade, or the start-up guard keeps the server not ready.** Keep the pin in your values on every later upgrade; moving to 19 is a dump and restore. See [Upgrading From 1.x](#upgrading-from-1-x).
+- **A 1.x release must run the in-place upgrade or pin `image: pgvector/pgvector:0.8.7-pg18`, or the start-up guard keeps the server not ready.** A pin stays in your values on every later upgrade; the in-place upgrade moves the data to 19. See [Upgrading From 1.x](#upgrading-from-1-x).
+- **Upgrading from 2.0.1 or earlier turns on daily volume snapshots.** Set `volumeset.snapshots.schedule: ""` to keep them off.
 - **`cpln helm uninstall` deletes the volume set** and the database with it. Your credentials secret is yours and is left alone.
 
 ## External References
