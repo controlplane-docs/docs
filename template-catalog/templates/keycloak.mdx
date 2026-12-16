@@ -109,7 +109,7 @@ Install from the marketplace registry, naming your two secrets:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/keycloak \
-  --version 3.1.0 --gvc GVC_NAME \
+  --version 3.3.0 --gvc GVC_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgresHA.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
@@ -145,7 +145,7 @@ To install using another method, follow the instructions for your preferred tool
 ### Keycloak
 
 ```yaml
-image: quay.io/keycloak/keycloak:26.8.1
+image: quay.io/keycloak/keycloak:26.8.2
 
 # Replica count. 2+ (default) forms an Infinispan cluster over JGroups JDBC_PING
 # for zero-downtime restarts. 1 = dev mode: clustering fully disabled (local cache).
@@ -210,6 +210,8 @@ postgresHA:
 postgres:
   enabled: true
   image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-keycloak-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   volumeset:
@@ -552,7 +554,7 @@ In HA mode, `1.5.1` also moves the database to `controlplanecorporation/patroni-
 
 To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/4.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new Keycloak release (same two prerequisite secrets) in place of the second database release, and both Keycloak workloads stopped during the copy.
 
-**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `cpln workload get-deployments RELEASE_NAME-postgres --gvc GVC_NAME` then stays not ready, Keycloak waits for its database, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
+**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart converts it only when you turn on the in-place upgrade below: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `cpln workload get-deployments RELEASE_NAME-postgres --gvc GVC_NAME` then stays not ready, Keycloak waits for its database, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
@@ -561,10 +563,35 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --s
 **Stay on PostgreSQL 18:** upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/keycloak --version 3.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/keycloak --version 3.3.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
-**Move to PostgreSQL 19, side by side** (Keycloak gets a new endpoint, so every application must move to the new issuer URL; logins are down during the copy):
+**Move to PostgreSQL 19 in place (recommended).** The chart converts the existing data with `pg_upgrade` (the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image) and keeps the same release, endpoint and credentials. The database is down while its data is converted, and Keycloak reconnects when it is back.
+
+1. Take a backup first (see [Backing Up](#backing-up)), or a snapshot of the `RELEASE_NAME-pg-vs` volume set.
+2. Upgrade with the in-place upgrade on, and remove any `postgres.image: postgres:18` pin from your values file:
+
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/keycloak --version 3.3.0 --gvc GVC_NAME -f my-values.yaml \
+     --set postgres.majorUpgrade.enabled=true
+   ```
+
+3. Wait until the logs show the conversion finished:
+
+   ```bash
+   cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+   ```
+
+4. Upgrade again with it off. The database restarts once more, on the `postgres:19` image:
+
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/keycloak --version 3.3.0 --gvc GVC_NAME -f my-values.yaml \
+     --set postgres.majorUpgrade.enabled=false
+   ```
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original PostgreSQL 18 files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading from 3.x](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.3.0/README.md#upgrading-from-3x) in the postgres README, using `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
+**Or move to PostgreSQL 19 side by side** (Keycloak gets a new endpoint, so every application must move to the new issuer URL; logins are down during the copy):
 
 1. Stop the old Keycloak, so nothing writes to its database: `cpln workload stop OLD_RELEASE-keycloak --gvc GVC_NAME`.
 2. Install this version as a NEW release in single-instance mode with the **same two prerequisite secrets** (`admin.secretName` and `postgres.config.credentialsSecretName`), so the copied tables belong to the role Keycloak connects as.
@@ -603,6 +630,10 @@ Tokens and sessions issued before the upgrade under a different issuer are refus
 3.1.0 moves the single-instance database to `postgres` 4.2.0; HA mode (the default) is unchanged.
 
 **Single-instance mode:** each backup now uploads a manifest and is checked after upload (the default backup image moves to `postgres-backup:19.2.0`; keep 19.2.0 or later if you set `postgres.backup.image`). An optional cleanup job, `postgres.backup.retention` (S3 and MinIO), deletes old verified backups with its own credential. The backup job no longer needs permission to delete: to narrow its credential, follow [Upgrading to 4.2.0](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#upgrading-to-420-tighten-the-backup-credential) in the `postgres` README. Backups keep working with the credential you have.
+
+### Upgrading From 3.2.0
+
+3.3.0 moves Keycloak from 26.8.1 to 26.8.2, a patch release that fixes security vulnerabilities, among them an account takeover in organization identity-first login (CVE-2026-112208). No values change: upgrade with the values you already use. If your values set `image`, change it to `quay.io/keycloak/keycloak:26.8.2` or remove it.
 
 ### Scaling and Availability
 
@@ -693,7 +724,7 @@ Tokens and sessions issued before the upgrade under a different issuer are refus
 - **Uninstalling deletes the database volume sets** — the database (and, in HA mode, etcd) volume sets go with the release, so data does not survive a reinstall. Enable backups.
 - **Keep `hostname` in your values on every upgrade if you set it.** It is the issuer your applications trust; an upgrade without it moves every token to the canonical endpoint and those applications reject them. See [Upgrading from 2.x](#upgrading-from-2-x).
 - **Token, JWKS and userinfo URLs follow the request; the issuer and emailed links do not.** The discovery document's `token_endpoint`, `jwks_uri` and `userinfo_endpoint` use the host the request arrived on, so apps in the GVC can fetch tokens over the internal address. The `issuer`, login and logout URLs and password-reset links always use `hostname`: configure apps with fixed endpoint URLs, or validate each token's `iss` against `hostname`.
-- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. A new release has a new issuer URL, so applications must be pointed at it. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release with the single-instance database needs either `postgres.image: postgres:18` in your values on that and every later upgrade, or the one-time `postgres.majorUpgrade.enabled=true` conversion to PostgreSQL 19.** Otherwise the database refuses to start (data untouched). A side-by-side copy into a new release has a new issuer URL, so applications must be pointed at it. See [Upgrading from 1.x](#upgrading-from-1-x).
 
 ## External References
 

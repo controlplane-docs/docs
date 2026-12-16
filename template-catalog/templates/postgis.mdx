@@ -1,13 +1,13 @@
 ---
 title: PostGIS
 icon: /template-catalog/templates/icons/postgis.png
-description: Single-replica PostgreSQL 18 with the PostGIS 3.6 spatial extension on a persistent volume, with optional scheduled pg_dumpall backups to S3 or GCS. Deploys into an existing GVC and needs a dictionary credentials secret created before install.
+description: Single-replica PostgreSQL 19 with the PostGIS 3.7 spatial extension on a persistent volume, with optional scheduled pg_dumpall backups to S3 or GCS. Deploys into an existing GVC and needs a dictionary credentials secret created before install.
 keywords: ['gis', 'geospatial db', 'postgres', 'mapping db', 'geometry', 'geography', 'st_intersects', 'geojson', 'template_postgis', 'psql', 'pg_dump', 'alter role', 'postgis_topology', 'tiger geocoder']
 ---
 
 ## Overview
 
-PostGIS extends PostgreSQL with geographic object types, spatial indexes and spatial SQL functions, making it the standard choice for location-aware applications. This template deploys one PostgreSQL 18 server with PostGIS 3.6 on a persistent volume, and an optional cron job that writes compressed `pg_dumpall` backups to AWS S3 or Google Cloud Storage.
+PostGIS extends PostgreSQL with geographic object types, spatial indexes and spatial SQL functions, making it the standard choice for location-aware applications. This template deploys one PostgreSQL 19 server with PostGIS 3.7 on a persistent volume, and an optional cron job that writes compressed `pg_dumpall` backups to AWS S3 or Google Cloud Storage.
 
 Database credentials are **not** template values. The server reads its username, password and database name from a [dictionary secret](/guides/create-secret/dictionary) you create before installing, so no password passes through Helm or lands in the release. The template creates no credential secret of its own.
 
@@ -23,8 +23,8 @@ This is a single server, not a cluster — there is no replication or failover. 
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-postgis` | PostgreSQL 18 + PostGIS 3.6 server (stateful, 1 replica, TCP `5432`) | — |
-| Volume Set | `RELEASE_NAME-postgis-vs` | `PGDATA` on an `ext4` general-purpose SSD volume; a final snapshot is taken on deletion and kept for 7 days | — |
+| Workload | `RELEASE_NAME-postgis` | PostgreSQL 19 + PostGIS 3.7 server (stateful, 1 replica, TCP `5432`) | — |
+| Volume Set | `RELEASE_NAME-postgis-vs` | `PGDATA` on an `ext4` general-purpose SSD volume; snapshotted daily and kept 7 days by default, plus a final snapshot on deletion | — |
 | Identity | `RELEASE_NAME-postgis-identity` | Shared by the server and backup workloads; carries the cloud account binding when backups are enabled | — |
 | Policy | `RELEASE_NAME-postgis-policy` | Grants the identity `reveal` on exactly the credentials secret you created, plus the backup config secret when backups are enabled | — |
 | Secret | `RELEASE_NAME-postgis-config` | Backup bucket name (and AWS region) only — holds no credentials | `backup.enabled: true` |
@@ -72,7 +72,7 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgis \
-  --version 1.4.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=SECRET_NAME
 ```
 
@@ -107,7 +107,7 @@ Each block below is the shipped default for that part of `values.yaml`.
 ### Server and Resources
 
 ```yaml
-image: postgis/postgis:18-3.6
+image: postgis/postgis:19-3.7 # PostgreSQL 19 + PostGIS 3.7 for new installs. Upgrading a 1.x release: set postgis/postgis:18-3.6, its data's major (README, "Upgrading from 1.x")
 
 resources:
   minCpu: 200m
@@ -115,6 +115,22 @@ resources:
   maxCpu: 500m
   maxMemory: 1024Mi
 ```
+
+The tag is `{PostgreSQL major}-{PostGIS version}`. A start-up guard runs before PostgreSQL. It compares the major version of the data directory with the image's major and, on a mismatch, does not start PostgreSQL and changes nothing on the volume. An image change therefore never converts data; the in-place major upgrade does. See [Upgrading From 1.x](#upgrading-from-1-x).
+
+### In-place Major Upgrade
+
+```yaml
+# In-place upgrade of an older data directory (PostgreSQL 18 or earlier) to PostgreSQL 19 (README, "Upgrading
+# from 1.x"). true: the server runs the pgautoupgrade image, which converts the data in place and then serves it;
+# PostGIS for both majors is installed at start, at the series of `image`. Set it back to false once the logs
+# show "Upgrade to PostgreSQL 19 complete"; the server then runs `image`.
+majorUpgrade:
+  enabled: false
+  image: pgautoupgrade/pgautoupgrade:19.0-trixie
+```
+
+Turn `majorUpgrade.enabled` on for one upgrade only, to convert an existing PostgreSQL 18 or older data directory. Steps are in [Upgrading From 1.x](#upgrading-from-1-x).
 
 <Note>
 On a stateful workload the ratio of `maxCpu` to `minCpu` may not exceed 4:1. Raising `maxCpu` without raising `minCpu` can cross that limit and is rejected when the workload is applied.
@@ -144,7 +160,12 @@ volumeset:
     maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule.
 
 ### Internal Access
 
@@ -170,9 +191,9 @@ This template has no public access knob; the server is reachable only from insid
 A cron workload runs `pg_dumpall` on the schedule and uploads a gzip-compressed SQL dump of every database and role to the bucket for the chosen `provider`. It authenticates with the `username` and `password` from your credentials secret. Each provider's bucket, cloud account and policy steps are under [Backing Up](#backing-up).
 
 ```yaml
-backup: # compatible with Postgis 17+
+backup:
   enabled: false
-  image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0 # tag 18.1.0 = Postgres 18, 17.1.0 = Postgres 17
+  image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
   schedule: "0 2 * * *"   # daily at 2am UTC
 
   resources:
@@ -195,7 +216,7 @@ backup: # compatible with Postgis 17+
 ```
 
 <Note>
-Backups require PostgreSQL 17 or later, and `backup.image` must match the server's major version: tag `18.1.0` for `postgis/postgis:18-*`, `17.1.0` for `postgis/postgis:17-*`. A mismatched client refuses to dump a newer server.
+`backup.image` must be at least the server's PostgreSQL major version. The default tag `19.1.0` is a PostgreSQL 19 client that also dumps a server pinned to 18. A client older than the server refuses to dump it.
 </Note>
 
 ## Connecting
@@ -207,7 +228,7 @@ This template exposes no public endpoint. Everything below is reachable from ins
 | PostGIS | `RELEASE_NAME-postgis.GVC_NAME.cpln.local:5432` | Standard PostgreSQL wire protocol; any PostgreSQL client or driver works. |
 | Credentials | `cpln secret reveal SECRET_NAME -o yaml` | The `username`, `password` and `database` keys. Never stored in the Helm release. |
 
-The database named in your secret has the `postgis` and `postgis_topology` extensions (plus `fuzzystrmatch` and `postgis_tiger_geocoder` on PostGIS 3.6) loaded at first boot. The image also creates a `template_postgis` template database with the same extensions, so `CREATE DATABASE newdb TEMPLATE template_postgis;` gives any additional database spatial support without running `CREATE EXTENSION` yourself.
+The database named in your secret has the `postgis` and `postgis_topology` extensions (plus `fuzzystrmatch`; databases created before PostGIS 3.7 may also have `postgis_tiger_geocoder`, which PostGIS 3.7 no longer ships) loaded at first boot. The image also creates a `template_postgis` template database with the same extensions, so `CREATE DATABASE newdb TEMPLATE template_postgis;` gives any additional database spatial support without running `CREATE EXTENSION` yourself.
 
 To verify from your own machine, tunnel to the server and connect with `psql`:
 
@@ -230,10 +251,6 @@ cpln workload exec RELEASE_NAME-postgis --gvc GVC_NAME --container postgis -- ps
 ### Backing Up
 
 Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that provider's setup below first. The job writes `postgres-TIMESTAMP.sql.gz` objects under `backup.PROVIDER.prefix` in your bucket on every run of `backup.schedule`.
-
-<Note>
-The backup and restore procedures on this page follow the chart's configuration and the published backup image, which are shared with the [PostgreSQL](/template-catalog/templates/postgres) template, but they have not been exercised end to end on a PostGIS install. Rehearse a backup and a restore before relying on them.
-</Note>
 
 #### AWS S3
 
@@ -322,7 +339,7 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains, including the `CREATE EXTENSION` statements for PostGIS. Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgis 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
+Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains, including the `CREATE EXTENSION` statements for PostGIS. Replay it with a `psql` of version 19 or later; an older client prints `invalid command \unrestrict` against a newer dump. Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgis 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
 
 <Tabs>
   <Tab title="AWS S3">
@@ -375,6 +392,10 @@ ALTER ROLE USERNAME WITH PASSWORD 'NEW-STRONG-PASSWORD';
 
 Workloads resolve the secret when a replica starts, so an updated secret is not picked up by a running replica. The server does not need one — it keeps serving with the password now stored in the database — and the backup job reads the secret fresh on its next scheduled run.
 
+### Upgrading From 1.1.x or Earlier
+
+Version 1.2.0 renamed the workload and volume set (`RELEASE_NAME` became `RELEASE_NAME-postgis` and `RELEASE_NAME-postgis-vs`), so an in-place `cpln helm upgrade` starts the database on a new, empty volume and removes the old one. Install a new release of this version instead, move the data across, then remove the old release.
+
 ### Upgrading From 1.3.2 or Earlier
 
 Template versions up to 1.3.2 took the database credentials as plain Helm values with a working default password, and wrote them into a chart-owned secret named after the release. Version 1.4.0 removed both, and an upgrade that still carries the old keys is refused at render — your existing release is left running rather than restarted against a different password.
@@ -410,9 +431,70 @@ Template versions up to 1.3.2 took the database credentials as plain Helm values
 
 ### Upgrading From 1.4.0
 
-Version 1.4.1 removes the `aws::ReadOnlyAccess` managed policy from the backup identity. That policy granted read access to every bucket in your AWS account and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your own bucket-scoped policy happened to omit. The identity now carries `cpln-connector` and your `backup.aws.policyName` policy only.
+Version 1.4.1 removes the `aws::ReadOnlyAccess` managed policy from the backup identity. That policy granted read access to every bucket in your AWS account and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your own bucket-scoped policy happened to omit. The identity now carries your `backup.aws.policyName` policy only.
 
 Before upgrading an AWS-backed release, check that your IAM policy contains the full action list under [AWS S3](#aws-s3). If it already matches, no action is needed. GCS-backed releases and releases without backups are unaffected.
+
+### Upgrading From 1.4.1 or Earlier
+
+The backup identity no longer attaches the `cpln-connector` AWS policy; only your bucket-scoped policy is attached, and it is all the backup needs. No action is needed.
+
+### Upgrading From 1.x
+
+New installs run PostgreSQL 19 with PostGIS 3.7. A 1.x release's data directory is PostgreSQL 18, and a data directory only starts under the major version that created it. If a PostgreSQL 19 image meets an 18 data directory, the container does not start PostgreSQL and changes nothing on the volume: the replica stays not ready, and the logs repeat a `[pg-guard] REFUSING TO START` message with the exact fix.
+
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same and clients are unchanged. The database is down while the data is converted.
+
+<Steps>
+  <Step title="Take a backup">
+    Enable the [backup job](#backing-up) and run it, or check that the latest volume snapshot is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    The server starts on the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image, installs PostGIS for PostgreSQL 18 and 19 at the series of `image`, runs `pg_upgrade --link` on the volume, updates the PostGIS extensions and then serves the converted data on PostgreSQL 19. It needs outbound HTTPS to `apt.postgresql.org` and `deb.debian.org` to install PostGIS.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgis \
+      --version 2.0.0 --gvc GVC_NAME \
+      -f my-values.yaml --set majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgis"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    Upgrade again with `majorUpgrade.enabled: false` and without an `image` pin, so the server moves to `postgis/postgis:19-3.7`. Keep the upgrade off in your values from then on.
+  </Step>
+</Steps>
+
+The conversion keeps your indexes as they are (no reindex) and refreshes the planner statistics of every database before the server accepts connections. While it runs the replica reports ready, so the platform does not restart it part-way.
+
+**PostGIS 3.7 no longer ships `postgis_tiger_geocoder`.** The 1.x images created it in the first database by default, and after the upgrade it stays at its old version and cannot be updated. If you do not use the TIGER geocoder, drop it. This also drops its `tiger` and `tiger_data` schemas:
+
+```sql
+DROP EXTENSION postgis_tiger_geocoder CASCADE;
+```
+
+**If the upgrade is interrupted** before the conversion finished (the server restarted part-way, or `pg_upgrade` stopped on something it cannot convert), the server does not start again on its own. The logs repeat `[pg-upgrade] HOLDING`, and the original PostgreSQL 18 files are in `PGDATA/old`. Read why it stopped, turn the upgrade off with the image on 18, then put the files back. Turn the upgrade off first: while it is on, a restart runs the conversion again.
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgis"} |= "pg_upgrade"' --since 1h
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgis \
+  --version 2.0.0 --gvc GVC_NAME \
+  -f my-values.yaml --set majorUpgrade.enabled=false --set image=postgis/postgis:18-3.6
+```
+
+The server now holds with `[pg-guard] HOLDING` until the files are back. Restore them; it starts on PostgreSQL 18 by itself within a few seconds of the lock file going away:
+
+```bash
+cpln workload exec RELEASE_NAME-postgis --gvc GVC_NAME --container postgis -- bash -c \
+  'cd "$PGDATA" && rm -rf new && mv old/* . && rmdir old && { [ ! -f global/pg_control.old ] || mv global/pg_control.old global/pg_control; } && rm -f upgrade_in_progress.lock && cat PG_VERSION'
+```
+
+Fix the cause the logs named, then run the in-place upgrade again. A `[pg-upgrade] HOLDING: could not install PostGIS` message stops before anything on the volume changes: allow the outbound traffic and upgrade again. An upgrade interrupted after the conversion finished needs nothing: the next start clears its lock and serves the PostgreSQL 19 data.
+
+**Stay on PostgreSQL 18 with this chart.** Upgrade with `--set image=postgis/postgis:18-3.6` and keep that pin in your values file for every later upgrade — `cpln helm upgrade` does not reuse the release's values. Keep `backup.image` on a PostgreSQL 19 client; it backs up an 18 server too.
 
 ### Scaling and Availability
 
@@ -465,7 +547,7 @@ Before upgrading an AWS-backed release, check that your IAM policy contains the 
 
     **Cause:** `backup.image` carries an older PostgreSQL major than `image`. `pg_dumpall` refuses to dump a server newer than itself.
 
-    **Fix:** set `backup.image` to the tag matching your server — `18.1.0` for a PostgreSQL 18 image, `17.1.0` for 17 — and upgrade the release.
+    **Fix:** set `backup.image` to a tag whose PostgreSQL major is at least the server's (the default `19.1.0` covers 19 and 18) and upgrade the release.
   </Accordion>
   <Accordion title="Apply rejected with 'The ratio between cpu and minCpu must be less than 4:1'">
     **Symptom:** an install or upgrade fails and the server workload is not created or updated.
@@ -481,9 +563,11 @@ Before upgrading an AWS-backed release, check that your IAM policy contains the 
 - **Create the credentials secret before installing.** A reference to a secret that does not exist wedges the workload with no log output; see [Prerequisites](#prerequisites) for the one command that shows the reason.
 - **Credentials are read only when the volume is first initialized.** Rotate with `ALTER ROLE` inside PostgreSQL, then update the secret — see [Rotating the Password](#rotating-the-password).
 - **Do not scale the server past one replica.** It is a single instance on a single volume, not a replicated cluster.
-- **`cpln helm uninstall` deletes the volume set** and the database with it; a final snapshot is kept for 7 days. Your credentials secret is yours and is left alone.
+- **`cpln helm uninstall` deletes the volume set** and the database with it; its final snapshot is kept for 7 days. Your credentials secret is yours and is left alone.
 - **Every `cpln helm upgrade` restarts the server.** Treat each one as a short planned write outage.
-- **Match `backup.image` to the server's major version** (`18.1.0` for PostgreSQL 18, `17.1.0` for 17), or the backup job fails on every run.
+- **A 1.x release must run the in-place upgrade or pin `image: postgis/postgis:18-3.6`, or the start-up guard keeps the server not ready.** A pin stays in your values on every later upgrade; the in-place upgrade moves the data to 19.
+- **Upgrading from 1.4.1 or earlier turns on daily volume snapshots.** Set `volumeset.snapshots.schedule: ""` to keep them off.
+- **Keep `backup.image` at or above the server's PostgreSQL major version**, or the backup job fails on every run.
 - **Upgrading from 1.3.2 or earlier is a breaking change** — the removed keys stop the upgrade rather than resetting a password. See [Upgrading From 1.3.2 or Earlier](#upgrading-from-1-3-2-or-earlier).
 
 ## External References

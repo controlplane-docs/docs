@@ -116,7 +116,7 @@ Once the secrets exist, install from the marketplace registry, pointing each key
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set location=LOCATION_NAME \
   --set secrets.name=APP_KEYS_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
@@ -239,6 +239,8 @@ storage:
 postgres:
   enabled: true           # set postgresHA.enabled: true (and this false) for near-zero-downtime upgrades and failover
   image: postgres:19      # a release upgraded from 1.x keeps postgres:16 (see Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-plane-db-credentials   # Prerequisites 2
   resources:
@@ -359,7 +361,7 @@ Plane has no bootstrap credential: whoever completes `/god-mode` first becomes t
 
 ```bash
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set location=LOCATION_NAME \
   --set secrets.name=APP_KEYS_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
@@ -442,16 +444,49 @@ cpln volumeset snapshot create RELEASE_NAME-plane-minio-vs --gvc GVC_NAME --snap
 
 ### Upgrading from 1.x
 
-New installs run PostgreSQL 19, while a 1.x release's database is PostgreSQL 16 (or the major of the `postgres.image` it ran). A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the api and worker wait for the database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
+New installs run PostgreSQL 19, while a 1.x release's database is PostgreSQL 16 (or the major of the `postgres.image` it ran). A data directory only opens with its own major, and an image change alone never converts it: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the api and worker wait for the database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:16` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:16` in place of the keys shown there.
+
 **Stay on PostgreSQL 16:** run the upgrade with the image pinned, and keep `postgres.image: postgres:16` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you (Datastores, PostgreSQL image).
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane --version 3.0.0 --gvc GVC_NAME \
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/plane --version 3.1.0 --gvc GVC_NAME \
   -f my-values.yaml --set postgres.image=postgres:16
 ```
 
@@ -609,7 +644,7 @@ RabbitMQ creates its user on first boot only, and PostgreSQL its user on first i
 - **An S3-compatible `storage.s3.endpoint` must be reachable from users' browsers**, and the bucket needs the CORS rule above.
 - **Backups are off by default and cover the database only**: turn them on under [Backing Up](#backing-up); attachments live in the object store, so back that up too.
 - **Choose the database mode at install**: switching `postgres.enabled` / `postgresHA.enabled` on an existing release starts an empty database and deletes the old one. See [Switching Database Mode](#switching-database-mode).
-- **2.0.0 moves new single-instance databases to PostgreSQL 19.** A release from 1.x keeps PostgreSQL 16 only with `postgres.image: postgres:16` in its values; without it the database refuses to start and leaves the data untouched. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **2.0.0 moves new single-instance databases to PostgreSQL 19.** A release from 1.x keeps PostgreSQL 16 only with `postgres.image: postgres:16` in its values; without it the database refuses to start and leaves the data untouched. Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Turn telemetry off** in God Mode, General, if you do not want Plane to report usage.
 - **Plane's integrations service, Intake and Monitor are not part of the Community Edition.**
 

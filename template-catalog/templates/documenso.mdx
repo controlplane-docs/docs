@@ -107,7 +107,7 @@ Once your three secrets exist, install from the marketplace registry, pointing t
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documenso \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set location=LOCATION_NAME \
   --set secrets.name=APP_KEYS_SECRET_NAME \
   --set signing.certificateSecretName=SIGNING_CERT_SECRET_NAME \
@@ -278,6 +278,8 @@ A change to either access knob takes a couple of minutes to take effect after th
 postgres:
   enabled: true
   image: postgres:19          # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (README, "Upgrading from 1.x")
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     # REQUIRED — MUST EXIST BEFORE INSTALL, or the deployment WEDGES silently. A `dictionary` with the
     # URL-safe keys username, password, database (see README Prerequisites).
@@ -343,7 +345,7 @@ cpln workload exec RELEASE_NAME-postgres --gvc GVC_NAME --container postgresql -
   -c "UPDATE \"User\" SET \"emailVerified\" = NOW(), roles = '{ADMIN}' WHERE email = 'you@example.com';"
 ```
 
-In HA mode run the same `psql` in `RELEASE_NAME-postgres-ha`, container `patroni-postgres`, adding `-h RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local`. Then sign in, list the accounts with `SELECT email FROM "User";` in the same `psql` and delete any you do not recognise, and close sign-up by setting `signup.disabled: true` or `signup.allowedDomains`.
+In HA mode run the same `psql` in `RELEASE_NAME-postgres-ha`, container `patroni-postgres`, adding `-h RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local`. Then sign in, list the accounts with `SELECT email FROM "User";` in the same `psql` and delete any you do not recognize, and close sign-up by setting `signup.disabled: true` or `signup.allowedDomains`.
 
 ## Operations
 
@@ -406,16 +408,49 @@ cpln workload force-redeployment RELEASE_NAME-documenso --gvc GVC_NAME
 
 **Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with; new HA releases start on PostgreSQL 18. Moving an existing cluster to 18 is a copy into a new release: see [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. The backup identity no longer carries `cpln-connector`; your bucket-scoped IAM policy needs no change.
 
-**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Documenso stays not ready without its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. An image change alone never converts data: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Documenso stays not ready without its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documenso \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documenso \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documenso --version 2.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documenso --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (Documenso gets a new endpoint; signing pauses during the copy):
@@ -496,7 +531,7 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/documens
 - **Install into a GVC with one location** and set `location` to it; the bundled PostgreSQL starts in every GVC location.
 - **Switching from keyless S3 to static keys on an existing release** leaves the AWS binding on the identity; reinstall to clear it.
 - **Without SMTP no mail is sent**: send each signing link yourself.
-- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. Signing links already sent carry the old endpoint and stop working after a move to a new endpoint, so resend open documents. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place; the alternative is a copy into a new release. Signing links already sent carry the old endpoint and stop working after a move to a new endpoint, so resend open documents. See [Upgrading from 1.x](#upgrading-from-1-x).
 
 ## External References
 
