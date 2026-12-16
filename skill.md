@@ -23,6 +23,7 @@ Control Plane is a hybrid platform for deploying and managing containerized work
 - API: https://api.cpln.io
 - AI Plugin: `controlplane-com/ai-plugin` (recommended for Claude Code, Codex, Antigravity CLI — bundles MCP Server with skills, agents, slash commands, and guardrails)
 - MCP Server: `https://mcp.cpln.io/mcp` (101 tools for any MCP-compatible AI client; OAuth + per-org consent)
+- Agent setup: https://docs.controlplane.com/ai/agent-setup.md (the procedure an AI coding agent follows to connect itself to Control Plane)
 - Docs: https://docs.controlplane.com (page index for AI agents: https://docs.controlplane.com/llms.txt)
 - Full CLI conventions and hallucination traps: https://docs.controlplane.com/public/cli-conventions.md
 
