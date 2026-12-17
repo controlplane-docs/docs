@@ -1,87 +1,102 @@
 ---
 title: 'pgEdge'
 icon: /template-catalog/templates/icons/pgedge.png
-description: 'pgEdge active-active PostgreSQL 19 with Spock 5 multi-master replication across the locations you list, with a per-location HAProxy failover tier and PgBouncer pooler. Deploys into an existing GVC that already has those locations; a dictionary credentials secret must exist first.'
-keywords: ['active-active database', 'multi-master replication', 'distributed postgres', 'multi-region database', 'spock', 'replicate_ddl', 'sub_show_status', 'last-update-wins', 'conflict resolution', 'connection pooler', 'pgbouncer', 'haproxy failover', 'pg_dump restore', 'cockroachdb alternative', 'write anywhere']
+description: 'pgEdge active-active PostgreSQL 19 with Spock 5 multi-master replication across the locations you list, with per-location HAProxy failover and PgBouncer pooling. Deploys into an existing GVC that has those locations; two dictionary secrets (application and admin credentials) must exist first.'
+keywords: ['active-active database', 'multi-master replication', 'distributed postgres', 'multi-region database', 'spock', 'autoddl', 'sub_show_status', 'last-update-wins', 'conflict resolution', 'connection pooler', 'pgbouncer', 'haproxy failover', 'pg_dump restore', 'cockroachdb alternative', 'write anywhere']
 ---
 
 ## Overview
 
-pgEdge is an active-active distributed PostgreSQL cluster built on the Spock multi-master replication extension. Every node accepts reads and writes, and a row written on any node replicates to all the others with last-update-wins conflict resolution. This template deploys one set of PostgreSQL 19 nodes in each location you list, a per-location HAProxy failover tier that keeps a location serving when one of its nodes fails, a per-location PgBouncer connection pooler that gives applications a single endpoint, and an optional scheduled backup to S3 or GCS that also restores with one command.
+pgEdge is an active-active distributed PostgreSQL cluster built on the Spock multi-master replication extension. Every node accepts reads and writes, and a row written on any node replicates to all the others with last-update-wins conflict resolution. Schema changes replicate too. This template deploys one set of PostgreSQL 19 nodes in each location you list, a per-location HAProxy failover tier, a per-location PgBouncer connection pooler that gives applications a single endpoint, and an optional scheduled backup to S3 or GCS that also restores with one command.
 
-Database credentials are **not** template values. The nodes, the pooler and the backup job read the username, password and database name from a [dictionary secret](/guides/create-secret/dictionary) you create before installing, so no password passes through Helm or lands in the release.
+Applications connect as a regular database user, never a superuser. Nodes replicate as an internal superuser, `pgedge_admin`. Both sets of credentials are [dictionary secrets](/guides/create-secret/dictionary) you create before installing, so no password passes through Helm or lands in the release.
+
+A node opens to your application only once it has caught up with the peers it can reach. A node that is starting, joining, catching up after an outage or being rebuilt refuses application logins, and HAProxy routes around it. The connections replication uses are never refused.
 
 <Note>
-This template deploys into an existing [GVC](/reference/gvc) that you already have; it does not create, provision or manage one. Every location you list in `locations` must already be one of that GVC's locations. A GVC location you do not list starts nothing — its deployment reads `This workload location is deactivated because maxScale is set to 0.`, which is what a healthy install looks like in a shared GVC, not a fault.
+This template deploys into an existing [GVC](/reference/gvc) that you already have; it does not create, provision or manage one. Every location you list in `locations` must already be one of that GVC's locations. A GVC location you do not list starts nothing, so its deployment reads `This workload location is deactivated because maxScale is set to 0.`, which is expected in a shared GVC.
 </Note>
 
 ### What Gets Created
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-pgedge` | The PostgreSQL 19 + Spock 5 nodes (stateful, `locations[].replicas` nodes in each listed location, TCP `5432`). Every node is writable and individually addressable | — |
-| Workload | `RELEASE_NAME-pgedge-proxy` | Per-location HAProxy failover tier (standard, `proxy.minReplicas` to `proxy.maxReplicas` per location, TCP `5432`, plus HTTP `8404` health and `8405` stats). Each location's PgBouncer connects to it | — |
-| Workload | `RELEASE_NAME-pgbouncer` | PgBouncer connection pooler, the endpoint applications connect to (standard, `pgbouncer.minReplicas` to `pgbouncer.maxReplicas` per location, autoscales on requests per second, TCP `5432`) | — |
+| Workload | `RELEASE_NAME-pgedge` | PostgreSQL 19 and Spock 5 nodes (stateful, `locations[].replicas` nodes in each listed location, TCP `5432`). Every node is writable | — |
+| Workload | `RELEASE_NAME-pgedge-proxy` | Per-location HAProxy failover tier (standard, `proxy.minReplicas` to `proxy.maxReplicas` per location, TCP `5432`). Each location's PgBouncer connects to it | — |
+| Workload | `RELEASE_NAME-pgbouncer` | PgBouncer connection pooler and the only endpoint applications use (standard, `pgbouncer.minReplicas` to `pgbouncer.maxReplicas` per location, TCP `5432`) | — |
 | Workload | `RELEASE_NAME-pgedge-backup` | Scheduled `pg_dump` of your database to S3 or GCS, and the one-command restore (cron). Runs only in the first entry of `locations` | `backup.enabled: true` |
-| Volume Set | `RELEASE_NAME-pgedge-vs` | One `ext4` general-purpose SSD volume per node. Snapshotted on `volumeset.snapshots.schedule` (daily at 03:00 UTC by default), kept for `volumeset.snapshots.retentionDuration`, with a final snapshot on deletion | — |
-| Identity | `RELEASE_NAME-pgedge-identity` | Shared by every workload in the release; carries the cloud account binding when backups are enabled (on AWS, only your bucket-scoped policy) | — |
-| Policy | `RELEASE_NAME-pgedge-policy` | Grants the identity `reveal` on this release's secrets and on your credentials secret, and on nothing else | — |
-| Policy | `RELEASE_NAME-pgedge-gvc-policy` | Grants the identity `view` on exactly the one GVC the release is installed into, so each node can confirm at startup that the GVC has every location in `locations` | — |
-| Secret | `RELEASE_NAME-pgedge-startup` | The node startup script (initialization, Spock node and subscription setup) | — |
-| Secret | `RELEASE_NAME-pgedge-config` | The backup destination (bucket and region) | `backup.enabled: true` |
+| Volume Set | `RELEASE_NAME-pgedge-vs` | One `ext4` volume per node, snapshotted daily at 03:00 UTC and kept 7 days by default, growing automatically | — |
+| Identity | `RELEASE_NAME-pgedge-identity` | Identity of the nodes | — |
+| Identity | `RELEASE_NAME-pgbouncer-identity` | Identity of PgBouncer | — |
+| Identity | `RELEASE_NAME-pgedge-proxy-identity` | Identity of HAProxy | — |
+| Identity | `RELEASE_NAME-pgedge-backup-identity` | Identity of the backup job; the only one with cloud access | `backup.enabled: true` |
+| Policy | `RELEASE_NAME-pgedge-app-creds-policy` | `reveal` on your application credentials secret for the nodes, PgBouncer and HAProxy | — |
+| Policy | `RELEASE_NAME-pgedge-admin-creds-policy` | `reveal` on your admin credentials secret for the nodes (and the backup job when enabled) | — |
+| Policy | `RELEASE_NAME-pgedge-policy` | `reveal` on the release's own startup secret for the nodes | — |
+| Policy | `RELEASE_NAME-pgedge-gvc-policy` | `view` on the one GVC you install into, so each node can confirm at boot that the GVC has every location in `locations` | — |
+| Policy | `RELEASE_NAME-pgedge-backup-policy` | `reveal` on the backup configuration for the backup job | `backup.enabled: true` |
+| Secret | `RELEASE_NAME-pgedge-files` | Node startup script and cluster topology | — |
+| Secret | `RELEASE_NAME-pgedge-config` | Backup destination (bucket and region) | `backup.enabled: true` |
 
-Your credentials secret is created by you and is never part of the release.
+Your two credentials secrets are created by you and are never part of the release.
 
 ## Prerequisites
 
-Two things must exist before you install: a GVC that already has the locations you intend to use, and the credentials secret. Secrets are org-level, so no GVC flag is involved when creating one.
+Three things must exist before you install: a GVC with the locations you intend to use, an application credentials secret and an admin credentials secret. Secrets are org-level, so no GVC flag is involved when creating them.
 
 <Steps>
   <Step title="A GVC that contains every location you will list">
-    The template deploys into the GVC you pass to `--gvc`. It may have more locations than you list — nothing pgEdge-related runs in those — but it must have every one you do list. Check its locations under `spec.staticPlacement.locationLinks`:
+    The template deploys into the GVC you pass to `--gvc`. It may have more locations than you list, but it must have every one you do list. Check its locations under `spec.staticPlacement.locationLinks`:
 
     ```bash
     cpln gvc get GVC_NAME -o yaml
     ```
 
-    Set `locations` to a subset of what you see there. A location that is not on the GVC is not caught at install time — the install succeeds and the nodes then refuse to initialize (see [Troubleshooting](#troubleshooting)).
+    Set `locations` to a subset of what you see there.
   </Step>
-  <Step title="Create the database credentials secret">
-    A [dictionary secret](/guides/create-secret/dictionary) holding exactly three keys — `username`, `password` and `database`. The nodes create that user and that database on first boot, PgBouncer serves only that database, and its admin console accepts the same username and password. Do not name the database `pgbouncer`; that name is reserved for the admin console.
+  <Step title="Create the application credentials secret">
+    A dictionary secret with exactly three keys: `username`, `password` and `database`. The nodes create that user and database on first boot, and PgBouncer serves only that database. This is the user every client and connection string uses.
 
     ```bash
-    cpln secret create-dictionary --name SECRET_NAME \
+    cpln secret create-dictionary --name APP_CREDENTIALS_SECRET_NAME \
       --entry username=myuser \
       --entry password='YOUR-STRONG-PASSWORD' \
       --entry database=mydb
     ```
 
-    Set `postgres.credentialsSecretName` to the name you used. Secret names are org-wide, so give each release its own.
+    Set `postgres.credentialsSecretName` to this name. Secret names are org-wide, so give each release its own.
   </Step>
-  <Step title="Read the secret back later">
-    Pass `-o yaml`. A bare `cpln secret reveal` prints only a summary table, not the values:
+  <Step title="Create the admin credentials secret">
+    A dictionary secret with one key, `password`, for the internal superuser `pgedge_admin`, which handles replication and backups. Applications never use it, and only the pgEdge nodes and the backup job can read it.
 
     ```bash
-    cpln secret reveal SECRET_NAME -o yaml
+    cpln secret create-dictionary --name ADMIN_CREDENTIALS_SECRET_NAME \
+      --entry password='ANOTHER-STRONG-PASSWORD'
     ```
+
+    Set `postgres.adminCredentialsSecretName` to this name.
   </Step>
 </Steps>
 
+`username` and `database` use lowercase letters, digits and `_` only. The names `postgres`, `pgbouncer`, `pgedge_admin`, `template0` and `template1` are reserved. The two passwords must differ and contain no line breaks. A node whose secrets break these rules does not start and names the rule in its log. `username` and `database` are fixed once the cluster is created; passwords can change (see [Rotating Passwords](#rotating-passwords)).
+
+Clients must support SCRAM-SHA-256 authentication (libpq 10+, JDBC 42.2+).
+
 <Warning>
-**Create the secret before installing, or the deployment wedges silently.** The template refuses to render when `postgres.credentialsSecretName` is blank, but a name that points at a secret which does not exist installs "successfully" and then never starts. The container never runs, so `cpln logs` returns **zero lines** — there is nothing to log. The one place the reason appears is `status.versions[].message`:
+**Create both secrets before installing, or the deployment wedges silently.** A name that points at a secret which does not exist installs "successfully" and then never starts. The container never runs, so `cpln logs` returns **zero lines**. The one place the reason appears is `status.versions[].message`:
 
 ```bash
 cpln workload get-deployments RELEASE_NAME-pgedge --gvc GVC_NAME -o yaml
 ```
 
-Use `get-deployments` — plain `cpln workload get` has no `versions` key. Creating the missing secret repairs the deployment on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME` to skip the wait.
+Use `get-deployments`; plain `cpln workload get` has no `versions` key. After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME`.
 </Warning>
 
-Backups need a bucket and, for AWS or GCP, a Control Plane Cloud Account before they can be enabled — see [Backing Up](#backing-up). Nothing else is required.
+Backups need a bucket and, for AWS or GCP, a Control Plane Cloud Account before they can be enabled. See [Backing Up](#backing-up).
 
 ## Installation
 
-The default `locations` list names three AWS regions with three nodes each, so a real install nearly always carries its own location list. Lists cannot be set piecemeal with `--set` — Helm replaces the whole list, and a `--set locations[0].name=...` without `replicas` fails to render with `location 'aws-us-east-1' must have at least 1 replica` — so put them in a values file:
+The default `locations` list names three AWS regions with three nodes each, so a real install nearly always carries its own location list. Helm replaces a list as a whole, so put `locations` in a values file rather than `--set`:
 
 ```yaml
 # values.yaml
@@ -89,16 +104,17 @@ locations:
   - name: aws-us-east-1
     replicas: 1
 postgres:
-  credentialsSecretName: SECRET_NAME
+  credentialsSecretName: APP_CREDENTIALS_SECRET_NAME
+  adminCredentialsSecretName: ADMIN_CREDENTIALS_SECRET_NAME
 ```
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgedge \
-  --version 4.0.0 --gvc GVC_NAME \
+  --version 5.0.0 --gvc GVC_NAME \
   -f values.yaml
 ```
 
-PgBouncer becomes ready only once replication between all nodes is established, so on a new install it waits for the last node and the first writes reach every node. The same wait applies after you add nodes or locations; once ready, it stays ready through later node failures.
+After a first install, the endpoint accepts connections once the nodes have formed the cluster, a few minutes later.
 
 To install, follow the instructions for your preferred method:
 
@@ -128,9 +144,10 @@ To install, follow the instructions for your preferred method:
 
 ### Locations and Replicas
 
-Each entry pairs a location with a node count. Every location listed must already be on the GVC you install into; extra GVC locations run nothing. Listing the same location twice is rejected at render, because duplicates would produce duplicate Spock node names.
+Every location listed must already be on the GVC you install into. Each entry pairs a location with a node count. The first entry is the only location the backup cron runs in. A cluster has at most 16 nodes in all locations together.
 
 ```yaml
+# Every location listed here MUST already exist in the GVC you install into.
 locations: # For replicas: use 1 for dev/testing, 3 for production
   - name: aws-us-west-2
     replicas: 3
@@ -142,25 +159,12 @@ locations: # For replicas: use 1 for dev/testing, 3 for production
 multiZone: false  # Set to true to spread replicas across availability zones within each location
 ```
 
-| Environment | Replicas per location |
-|---|---|
-| Dev / testing | 1 |
-| Production | 3 |
-
-The **first** entry of `locations` is special: it is the only location the backup job runs in.
-
-`multiZone` spreads each location's pgEdge nodes, PgBouncer and HAProxy across that location's availability zones. Verify that your locations support multiple availability zones before you enable it.
-
-<Warning>
-Turn `multiZone` on at install or at any later upgrade, but never turn it off once it has been on. Each node's volume stays in the zone it was created in, so with `multiZone: false` a node whose volume is in another zone cannot be scheduled. `cpln helm upgrade` does not reuse earlier values, so keep `multiZone: true` in your values file, or pass `--set multiZone=true`, on every upgrade. Change it through the release, not by editing a workload: the chart sets it for each location, and those settings override the workload default.
-</Warning>
+`multiZone` spreads each location's nodes, PgBouncer and HAProxy across availability zones. Turn it on at install or any later upgrade, but never turn it off once it has been on: each node's volume stays in the zone it was created in, and a node whose volume is in another zone stays `initializing`. Keep `multiZone: true` in your values on every upgrade.
 
 ### Image and Resources
 
-The node container exposes both a reservation and a limit. `maxCpu: 2` against `minCpu: 500m` is exactly the 4:1 ratio a stateful workload allows, so raise `minCpu` whenever you raise `maxCpu`.
-
 ```yaml
-image: ghcr.io/pgedge/pgedge-postgres:19.0-spock5.0.14-standard-1  # PostgreSQL 19 for new installs; upgrading a 3.x release keeps 17 (README, "Upgrading from 3.x")
+image: ghcr.io/pgedge/pgedge-postgres:19.0-spock5.0.14-standard-1  # PostgreSQL 19
 
 resources:
   minCpu: 500m
@@ -169,22 +173,30 @@ resources:
   maxMemory: 4Gi
 ```
 
-Each node checks its data directory before PostgreSQL starts and refuses to start on a data directory created by a different PostgreSQL major, changing nothing on the volume. An image change therefore never converts data; see [Upgrading from 3.x](#upgrading-from-3-x).
-
-Each node accepts 300 connections. The template sets this; it is not a values key.
+A release stays on the PostgreSQL major its data was created with. See [Moving to Another PostgreSQL Major](#moving-to-another-postgresql-major).
 
 ### Credentials
 
 ```yaml
 postgres:
+  # Application credentials: a `dictionary` secret with `username`, `password` and
+  # `database`. Applications connect as this user; it is NOT a superuser.
   credentialsSecretName: my-pgedge-credentials
+  # Admin credentials: a `dictionary` secret with one key, `password`, for the
+  # internal superuser `pgedge_admin` (replication between nodes, backups).
+  # Only the pgEdge nodes and the backup job can read it.
+  adminCredentialsSecretName: my-pgedge-admin-credentials
+  # WAL a node keeps for a peer that is down. A peer that falls further behind
+  # is rebuilt from another node when it returns (README, "Node outages").
+  # "-1" keeps WAL without limit -- a long outage can then fill the volume.
+  maxSlotWalKeepSize: 4GB
 ```
 
-The named [dictionary secret](/guides/create-secret/dictionary) must exist before install and hold `username`, `password` and `database` — see [Prerequisites](#prerequisites). The nodes, PgBouncer, HAProxy's health checks and the backup job all read it; nothing else in the release carries a credential.
+See [Node Outages](#node-outages) for what `maxSlotWalKeepSize` controls.
 
 ### Volume Set
 
-Set the initial storage capacity per node (minimum 10 GiB), the volume snapshot schedule, and whether volumes grow as data grows:
+The initial capacity is at least 10 GiB. Autoscaling is on by default because a node keeps WAL for a peer that is down.
 
 ```yaml
 volumeset:
@@ -193,19 +205,15 @@ volumeset:
     schedule: "0 3 * * *"    # volume snapshots of every node, daily at 3am UTC; at most hourly; "" turns them off
     retentionDuration: 7d    # how long each snapshot is kept
   autoscaling:
-    enabled: false  # Set to true to enable autoscaling
+    enabled: true   # grows the volume as data and retained WAL grow
     maxCapacity: 100  # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10  # Minimum free percentage to trigger scaling
     scalingFactor: 1.2  # How much to scale up when triggered
 ```
 
-`snapshots.schedule` must be a cron expression with a single fixed minute; anything more frequent than hourly is refused at render. A final snapshot of each volume is taken when the volume set is deleted, whether or not a schedule is set.
-
 ### HAProxy Failover Tier
 
-The request flow is `app → PgBouncer (pooler) → HAProxy (failover) → pgEdge node`. PgBouncer pools connections; HAProxy picks the node. Both run one set per location, and the endpoint applications connect to is the PgBouncer one.
-
-Each location's HAProxy sends all of that location's traffic to **its own** first node (`replica-0`) and, if that node is unhealthy, fails over in order to the other local nodes, then to the nodes of the other locations in `locations` order — so applications keep serving through a node failure without changing anything. Every location writes to its own node, so the cluster is active/active. The tier is always on.
+The request flow is `app → PgBouncer (pooler) → HAProxy (failover) → pgEdge node`, with one set of each per location. Each location's HAProxy sends traffic to its own location's `replica-0` and, if that node is unhealthy or not open to applications, fails over in order to the other local nodes, then to a remote location.
 
 ```yaml
 proxy:
@@ -217,11 +225,9 @@ proxy:
   maxReplicas: 2         # per location
 ```
 
-All of a location's statements land on whichever node HAProxy currently prefers, so local reads are not spread across a location's other nodes; that is the deliberate trade for read-your-writes consistency within a location.
-
 ### PgBouncer Connection Pooler
 
-PgBouncer multiplexes application connections into a smaller pool of real database connections, protecting PostgreSQL from connection exhaustion under high concurrency. It serves only the database named in your credentials secret. `minReplicas` and `maxReplicas` are per location, and PgBouncer autoscales between them on request rate.
+PgBouncer multiplexes application connections into a smaller pool of real database connections.
 
 ```yaml
 pgbouncer:
@@ -236,41 +242,34 @@ pgbouncer:
   maxReplicas: 4         # per location
 ```
 
-**Connection budget.** Every PgBouncer replica in a location pools onto that location's `replica-0`, and each node accepts 300 connections. The defaults use at most 20 × 4 = 80 per location, so one node can carry three locations' pools after a failover. If you raise `defaultPoolSize` or `maxReplicas`, keep `defaultPoolSize × maxReplicas × number of locations` under about 290.
+Every PgBouncer replica in a location pools onto that location's `replica-0`, and each node accepts 300 connections. The defaults use at most 20 × 4 = 80 per location, so one node can carry three locations' pools after a failover. If you raise `defaultPoolSize` or `maxReplicas`, keep `defaultPoolSize × maxReplicas × number of locations` under about 290.
 
-| Pool mode | Behavior |
+| Pool mode | Behaviour |
 |---|---|
-| `transaction` | Connection held only for the duration of a transaction. Best for most web and API workloads. Protocol-level prepared statements work; session-level `SET`, advisory locks and `LISTEN` do not. A temporary table works only within a single transaction (`CREATE TEMP TABLE … ON COMMIT DROP`): one created outside a transaction stays on the pooled server connection and is visible to other clients. |
-| `session` | Connection held for the entire client session. Compatible with all PostgreSQL features but provides less connection reuse. A session idle for more than 1 hour is closed by the failover tier; clients reconnect. |
-| `statement` | Connection returned after every statement. Multi-statement transactions are rejected. Rarely used. |
+| `transaction` | Connection held only for a transaction. Best for most web and API workloads. Protocol-level prepared statements work. Session-level `SET`, advisory locks and `LISTEN` do not, and temporary tables work only within one transaction (`CREATE TEMP TABLE … ON COMMIT DROP`) |
+| `session` | Connection held for the whole client session. Compatible with every Postgres feature, with less reuse. A session idle for more than 1 hour is closed by the failover tier, so clients reconnect |
+| `statement` | Connection returned after every statement. Multi-statement transactions are rejected. Rarely used |
 
-**Session settings in the connection string.** In `transaction` mode (the default), clients may pass these through the `options` startup parameter (`PGOPTIONS='-c statement_timeout=5s'`, libpq `options=`, JDBC `options=`), and PgBouncer applies them on every server connection the client uses: `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout`, `work_mem`, `maintenance_work_mem`, `default_transaction_isolation`, `client_min_messages`, plus `search_path`, `application_name`, `TimeZone`, `DateStyle` and `client_encoding`. Any other setting in `options` is refused at connect with `unsupported startup parameter in options` — set it with `ALTER ROLE … SET` instead.
+In `transaction` mode, a test from a single session can make `SET`, advisory locks or `LISTEN` look as if they work, and they break once several clients share the pool.
 
-In `session` mode, `options` is reliably applied only on a brand-new server connection; a client handed a pooled connection silently gets the server defaults. Run `SET` at the start of each session instead, or `ALTER ROLE … SET` on **every** node — that reaches new server connections only, so run `RECONNECT` on the PgBouncer admin console or wait up to 5 minutes.
+In `transaction` mode, clients may pass these settings through the `options` startup parameter (`PGOPTIONS='-c statement_timeout=5s'`, libpq `options=`, JDBC `options=`), and PgBouncer applies them on every server connection the client uses: `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout`, `work_mem`, `maintenance_work_mem`, `default_transaction_isolation`, `client_min_messages`, plus `search_path`, `application_name`, `TimeZone`, `DateStyle` and `client_encoding`. Any other setting in `options` is refused at connect. In `session` mode, `options` is reliably applied only on a brand-new server connection; run `SET` at the start of each session instead.
 
 ### Internal Access
 
-Controls which workloads can connect to the nodes, the failover tier and PgBouncer. Nothing in this template is exposed publicly, and there is no public access option.
+`internal_access` controls which workloads can connect to PgBouncer, the endpoint applications use. The pgEdge nodes and HAProxy accept only this release's own workloads, whatever you set here.
 
 ```yaml
-internal_access: # Applies to the pgedge, PgBouncer and HAProxy workloads
+internal_access: # Who may connect to PgBouncer, the endpoint applications use.
+                 # The pgEdge nodes and HAProxy accept only this release's own workloads.
   type: same-gvc  # options: same-gvc, same-org, workload-list
   workloads:  # For workload-list: list only your clients --
               # this release's own workloads are added automatically
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-- `same-gvc` — Allow access from all workloads in the same GVC.
-- `same-org` — Allow access from all workloads in the org.
-- `workload-list` — Allow access only from the workloads you list, **plus this release's own workloads**, which the template adds for you.
-
-<Warning>
-**With `workload-list`, list only your own client workloads.** The same list governs Spock replication between the nodes, HAProxy's and PgBouncer's connections, and the backup job's connection, so the template always adds this release's pgedge, PgBouncer, HAProxy and (when enabled) backup workloads to it. Anything of the release's you add by hand is de-duplicated.
-</Warning>
-
 ### Backup
 
-When `backup.enabled` is `true`, a cron workload dumps your database on the configured schedule and uploads it to S3 or GCS. The same workload performs restores. Keep `schedule` quoted; any valid cron expression works, including one beginning with `*`. The bucket, cloud account and IAM setup are described under [Backing Up](#backing-up).
+Backups are optional and off by default. Set the schedule here and prepare your bucket as described in [Backing Up](#backing-up).
 
 ```yaml
 backup:
@@ -280,8 +279,8 @@ backup:
   activeDeadlineSeconds: 21600  # a backup or restore still running after 6 h is stopped
 
   resources:
-    cpu: 100m
-    memory: 256Mi  # 128Mi measured OOM-killing the GCS upload
+    cpu: 500m
+    memory: 512Mi  # streamed uploads buffer up to 128Mi
 
   provider: aws  # Options: aws or gcp
 
@@ -301,21 +300,18 @@ backup:
 ## Connecting
 
 <Warning>
-**Your application must retry — build it in from the start.** Restarts, upgrades and failovers are routine, and each one fails a few connections or statements for a few seconds even though the database stays up. Retry a failed connection with a short backoff (about 0.5–1 seconds) for 10–15 seconds, and retry a failed statement, making retried writes idempotent. Connection pools usually replace a broken connection but do not re-run the failed query for you. Details: [Scaling and Availability](#scaling-and-availability).
+**Your application must retry; build it in from the start.** Restarts, upgrades and failovers each fail a few connections or statements for a few seconds even though the database stays up. Retry a failed connection with a short backoff (about 0.5 to 1 second) for 10 to 15 seconds, and retry a failed statement, making retried writes idempotent. See [Scaling and Availability](#scaling-and-availability).
 </Warning>
 
-Connect through PgBouncer for all application traffic. The per-location HAProxy behind it handles node failover, and the endpoint does not change. Always use the fully-qualified `.GVC_NAME.cpln.local` form — the bare workload name does not resolve reliably from every workload type.
+Connect through PgBouncer for all application traffic. The per-location HAProxy behind it handles node failover, and the endpoint does not change. Always use the fully-qualified `.GVC_NAME.cpln.local` form.
 
 | What | Address | Notes |
 |---|---|---|
-| Pooled endpoint (use this) | `RELEASE_NAME-pgbouncer.GVC_NAME.cpln.local:5432` | Internal only. Each client reaches the PgBouncer in its own location |
-| Unpooled, with failover | `RELEASE_NAME-pgedge-proxy.GVC_NAME.cpln.local:5432` | HAProxy directly. Counts against the node's 300 connections |
-| A single node, directly | `replica-N.RELEASE_NAME-pgedge.LOCATION_NAME.GVC_NAME.cpln.local:5432` | Needed for schema changes and per-node checks. `N` runs from `0` to `replicas - 1`. Unpooled |
-| PgBouncer admin console | Pooled endpoint, database `pgbouncer` | Same username and password as your credentials secret |
-| Database, username, password | `cpln secret reveal SECRET_NAME -o yaml` | The `database`, `username` and `password` entries of your credentials secret. The pooler serves only that database |
+| Pooled endpoint | `RELEASE_NAME-pgbouncer.GVC_NAME.cpln.local:5432` | Internal only. Each client reaches the PgBouncer in its own location |
+| Database, username, password | `cpln secret reveal APP_CREDENTIALS_SECRET_NAME -o yaml` | The `database`, `username` and `password` entries of your application credentials secret. The pooler serves only that database |
 | Public endpoint | None | The template has no public access option |
 
-PgBouncer does not offer TLS — use `sslmode=disable` or `sslmode=prefer`; traffic stays inside the GVC. Clients must support SCRAM-SHA-256 authentication (libpq 10+, JDBC 42.2+).
+PgBouncer does not offer TLS. Use `sslmode=disable` or `prefer`; traffic stays inside the GVC. The pgEdge nodes have no internet egress.
 
 To verify from your own machine, tunnel to PgBouncer and run a query against the tunnel:
 
@@ -327,149 +323,128 @@ cpln port-forward RELEASE_NAME-pgbouncer 5432:5432 --gvc GVC_NAME
 psql "postgresql://USERNAME:PASSWORD@127.0.0.1:5432/DATABASE" -c 'select version()'
 ```
 
-To check replication from inside a node, run `psql` on it — the container already carries the credentials in its environment:
+### What the Application User Can Do
+
+The application user can do everything inside its own database: create schemas, tables, functions and trusted extensions (`btree_gin`, `btree_gist`, `citext`, `cube`, `fuzzystrmatch`, `hstore`, `intarray`, `ltree`, `pg_trgm`, `pgcrypto`, `tablefunc`, `unaccent`, `uuid-ossp` and others), and it owns the `public` schema. It cannot change database or server settings, read Spock's tables, run `ALTER EXTENSION`, or connect to other databases.
+
+Other extensions (`vector`, `postgis`, `pg_stat_statements`, `pgaudit`, `snowflake`) are created by the administrator; a `CREATE EXTENSION` run once replicates to every node. `pg_cron` is not loaded, because its jobs would run on every node. Large objects (`lolor`) are not supported.
+
+### Administrative Access
+
+Spock status, database settings and extensions that need a superuser are handled as `pgedge_admin`, from inside a node:
 
 ```bash
-cpln workload exec RELEASE_NAME-pgedge --gvc GVC_NAME --replica RELEASE_NAME-pgedge-0 --location LOCATION_NAME --container pgedge -- bash -c 'psql -U "$PG_USERNAME" -d "$PG_DATABASE" -c "SELECT subscription_name, status FROM spock.sub_show_status();"'
+cpln workload exec RELEASE_NAME-pgedge --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-pgedge-0 --container pgedge -- env PGOPTIONS='-c search_path=pg_catalog,pgedge' psql -U pgedge_admin -d DATABASE -c "SELECT subscription_name, status FROM spock.sub_show_status();"
 ```
 
-On a healthy cluster of N nodes every node returns N−1 rows and each reads `replicating`.
+On a healthy cluster of N nodes every node returns N−1 rows and each reads `replicating`. Keep that search path in every superuser session in your database, because the application owns `public`. Name the schema of your own objects (`SELECT count(*) FROM public.orders;`) and when creating an extension (`CREATE EXTENSION vector SCHEMA public;`).
 
 ### Schema Changes and DDL
 
-Spock replicates row-level changes (`INSERT`, `UPDATE`, `DELETE`) automatically. **DDL does not replicate.** A plain `CREATE TABLE` or `ALTER TABLE` applies only to the node you ran it on; the other nodes never learn about it, and rows written into that table on one node cannot be applied on a node where it does not exist. Run DDL against a node directly, never through PgBouncer.
+DDL replicates automatically. `CREATE`, `ALTER` and `DROP` run on any node, including an ORM's migrations through PgBouncer, apply on every node, and new tables join replication by themselves. Run each schema change once, through the normal endpoint, against one node only. Each replicated statement reports `INFO: DDL statement replicated.`.
 
-<Warning>
-**Every table must have a `PRIMARY KEY`.** The template adds each new table to the `default` replication set automatically, and that set replicates `UPDATE` and `DELETE`, which Spock cannot do without a key. A table without one does not merely fail to replicate — the `CREATE TABLE` itself is rejected. Temporary and `UNLOGGED` tables are exempt: they are never replicated and stay on the node that created them.
+`CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY` are refused for the application user, because Spock does not replicate them. Turn off the concurrent option in migrations (Rails `algorithm: :concurrently`, Django `AddIndexConcurrently`) and use plain `CREATE INDEX`, which replicates but blocks writes to the table while it builds. For a large table, run the concurrent statement as `pgedge_admin` on every node instead. `REINDEX CONCURRENTLY` is allowed.
 
-```text
-ERROR:  table events cannot be added to replication set default
-DETAIL:  table does not have PRIMARY KEY and given replication set is configured to replicate UPDATEs and/or DELETEs
-```
-</Warning>
-
-#### Creating a Table
-
-The simplest correct procedure is to run the same `CREATE TABLE` on **every** node. The auto-add trigger fires locally on each one, so the table ends up in the `default` replication set everywhere and DML replicates in all directions:
-
-```sql
--- Run on EVERY node, connecting to each directly (not through PgBouncer)
-CREATE TABLE orders (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  amount numeric,
-  created_at timestamptz DEFAULT now()
-);
-```
-
-For larger clusters you can broadcast the DDL instead — but it takes **two** steps, and the second one runs on the other nodes, not on the node that broadcast:
-
-```sql
--- Step 1: on ONE node -- creates the table on all nodes
-SELECT spock.replicate_ddl('CREATE TABLE orders (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  amount numeric,
-  created_at timestamptz DEFAULT now()
-);');
-
--- Step 2: on every OTHER node -- adds the table to that node's replication set
-SELECT spock.repset_add_table('default', 'orders'::regclass);
-```
-
-Step 2 is needed because Spock suppresses event triggers while applying replicated changes, so the auto-add trigger fires only on the node that called `replicate_ddl`. Running step 2 on *that* node fails with `duplicate key value violates unique constraint "replication_set_table_pkey"`, and skipping it strands writes made on the other nodes. Confirm on every node — each must return a row:
-
-```sql
-SELECT * FROM spock.tables WHERE relname = 'orders';
-```
-
-#### Other DDL
-
-`ALTER TABLE` and `DROP TABLE` follow the same rule — apply on every node, or broadcast once:
-
-```sql
-SELECT spock.replicate_ddl('ALTER TABLE orders ADD COLUMN status text DEFAULT ''pending'';');
-SELECT spock.replicate_ddl('DROP TABLE orders;');
-```
+Schema changes with Spock's DDL settings switched off are refused for the application user. Leave `spock.enable_ddl_replication`, `spock.include_ddl_repset` and `spock.allow_ddl_from_functions` at their defaults.
 
 #### Primary Keys
 
-Use `uuid` primary keys instead of `serial` or `bigserial`. Each node maintains its own sequence, so auto-increment integers collide when the same value is generated on two nodes at once:
+Give every table a primary key. A table without one is accepted, but only its `INSERT`s replicate: an `UPDATE` or `DELETE` applies only on the node that ran it, and the copies then differ for good.
+
+Use `uuid` or Snowflake keys rather than `serial`, `bigserial` or identity columns. Sequences do not replicate, so each node has its own. A serving node keeps its sequences above the highest id it holds, but two nodes inserting within a few seconds of each other can still hand out the same id, and the second insert fails with a duplicate-key error or one of the rows is lost to the conflict.
 
 ```sql
--- Good: globally unique, no conflicts
-id uuid PRIMARY KEY DEFAULT gen_random_uuid()
-
--- Avoid: causes duplicate key conflicts under concurrent multi-node writes
-id serial PRIMARY KEY
+id uuid PRIMARY KEY DEFAULT gen_random_uuid()   -- good
+id serial PRIMARY KEY                           -- collides under multi-node writes
 ```
+
+Snowflake ids are `bigint`s that are unique across the cluster and ordered by time. The administrator creates the extension once (`CREATE EXTENSION snowflake;`); the application then creates a sequence and uses it as the default:
+
+```sql
+CREATE SEQUENCE orders_id_seq;
+CREATE TABLE orders (id bigint PRIMARY KEY DEFAULT snowflake.nextval('orders_id_seq'), ...);
+```
+
+#### Unique Constraints and Conflicts
+
+Each node checks constraints against its own rows. Two nodes that insert the same value into a `UNIQUE` column (other than the primary key) at about the same moment both commit, and the change that arrives second is rejected on the other node. The copies then differ, and the rejection is recorded in `spock.exception_log`. Generate such values in one place, or route the writes for a given value to one location.
+
+Concurrent updates to the same row resolve by last-update-wins on commit timestamp. Each change that was overwritten is recorded in `spock.resolutions` on the node that discarded it, kept 100 days and readable as `pgedge_admin`.
+
+#### Functions in Constraints and Indexes
+
+The application cannot use its own functions in `CHECK` constraints, domains, index expressions or predicates, partition keys, generated columns, or `ENABLE ALWAYS` and `ENABLE REPLICA` triggers. Enforce the rule in an ordinary `BEFORE INSERT OR UPDATE` trigger, or use plain built-in functions only. Built-in functions and functions from extensions are allowed there, except built-ins that run SQL text (such as `query_to_xml`) or that the application user cannot call. Ordinary triggers may call any function. A node refuses to join a cluster that already holds such objects, and logs which ones until they are removed.
+
+#### Tables That Do Not Replicate
+
+`UNLOGGED` and temporary tables never replicate: each stays on the node that created it, and a pooled connection may reach a different node next time. Large objects (`lo_*`) do not replicate either.
 
 ## Operations
 
 ### Backing Up
 
-When `backup.enabled` is `true`, the `RELEASE_NAME-pgedge-backup` cron workload dumps **your database** (the `database` entry of your credentials secret) with `pg_dump` in custom format and uploads it as `PREFIX/pgedge-RELEASE_NAME-YYYY-MM-DDTHH-MM-SSZ.dump`. Every node holds a full copy, so the job dumps the first node that accepts a login and moves on to the next if a dump fails. A run that fails part-way leaves no backup behind. The job runs only in the first location in `locations`, so backups pause while that whole location is down.
+Enable backups in the values file and prepare your S3 or GCS bucket. Each run dumps your database (the `database` entry of your application credentials secret) from the first node that is open to applications, moving on to the next if a dump fails, and writes it as `PREFIX/pgedge-RELEASE_NAME-YYYY-MM-DDTHH-MM-SSZ.dump`. Each backup has a `.sha256` file beside it, which a restore checks. A run that fails part-way leaves no backup behind. Roles and large objects are not included. The job runs only in your first location, so backups pause while that whole location is down.
 
-Roles and large objects (`lo_*`) are not included: Spock does not replicate large objects, and the user from your credentials secret owns everything that is restored.
-
-To take a backup now, start the job in your first location (the first entry of `locations`):
+To take a backup now, start the job in your first location (`locations[0]`):
 
 ```bash
-cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION
 ```
 
-#### AWS S3 Prerequisites
+Anyone who can write to the backup bucket can change what a restore loads. Give write access to the backup job only.
 
-1. Create your S3 bucket and note its name and region. Set `backup.aws.bucket` and `backup.aws.region`.
-2. If you do not have a Cloud Account set up, refer to the docs to [Create a Cloud Account](/guides/create-cloud-account). Note the cloud account name.
+#### AWS S3
+
+Complete these steps in your AWS account before installing:
+
+1. Create your bucket. Set `bucket` to its name and `region` to its region.
+2. If you do not have a Cloud Account set up, refer to the docs to [Create a Cloud Account](https://docs.controlplane.com/guides/create-cloud-account). Set `cloudAccountName`.
 3. Create a new AWS IAM policy with the following JSON (replace `YOUR_BUCKET_NAME`):
 
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "s3:GetObject",
-                "s3:PutObject",
-                "s3:DeleteObject",
-                "s3:ListBucket",
-                "s3:GetObjectVersion",
-                "s3:DeleteObjectVersion",
-                "s3:GetBucketLocation",
-                "s3:AbortMultipartUpload",
-                "s3:ListBucketMultipartUploads",
-                "s3:ListMultipartUploadParts"
-            ],
-            "Resource": [
-                "arn:aws:s3:::YOUR_BUCKET_NAME",
-                "arn:aws:s3:::YOUR_BUCKET_NAME/*"
-            ]
-        }
-    ]
-}
-```
+   ```json
+   {
+       "Version": "2012-10-17",
+       "Statement": [
+           {
+               "Effect": "Allow",
+               "Action": [
+                   "s3:GetObject",
+                   "s3:PutObject",
+                   "s3:DeleteObject",
+                   "s3:ListBucket",
+                   "s3:GetObjectVersion",
+                   "s3:DeleteObjectVersion",
+                   "s3:GetBucketLocation",
+                   "s3:AbortMultipartUpload",
+                   "s3:ListBucketMultipartUploads",
+                   "s3:ListMultipartUploadParts"
+               ],
+               "Resource": [
+                   "arn:aws:s3:::YOUR_BUCKET_NAME",
+                   "arn:aws:s3:::YOUR_BUCKET_NAME/*"
+               ]
+           }
+       ]
+   }
+   ```
 
-4. Set `backup.aws.cloudAccountName` to your cloud account name.
-5. Set `backup.aws.policyName` to the policy created in step 3.
+4. Set `policyName` to the policy created in step 3.
 
-<Note>
-**If your IAM policy predates template version 1.1.1**, update it to the full action list above. Earlier versions attached the AWS managed policy `ReadOnlyAccess` to the backup identity as well, which granted read access to every bucket in your account and silently supplied any read action your own policy omitted. The identity now carries `cpln-connector` and your bucket-scoped policy only.
-</Note>
+#### GCS
 
-#### GCS Prerequisites
+Complete these steps in your GCP account before installing:
 
-1. Create your GCS bucket and note its name. Set `backup.gcp.bucket`.
-2. If you do not have a Cloud Account set up, refer to the docs to [Create a Cloud Account](/guides/create-cloud-account). Note the cloud account name.
+1. Create your bucket. Set `bucket` to its name.
+2. If you do not have a Cloud Account set up, refer to the docs to [Create a Cloud Account](https://docs.controlplane.com/guides/create-cloud-account). Set `cloudAccountName`.
 3. Grant the cloud account's GCP service account the `Storage Admin` role. Control Plane uses it to give the backup job `roles/storage.objectAdmin` on this one bucket.
-4. Set `backup.gcp.cloudAccountName` to your cloud account name.
 
-#### Backup retention
+#### Backup Retention
 
-The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
+The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval. An age rule keeps no minimum, so if backups stop running, the last ones expire too.
 
 The rules below use the default prefix `pgedge/backups/`; change it if you changed `backup.<provider>.prefix`.
 
-**AWS S3.** `put-bucket-lifecycle-configuration` **replaces every existing rule on the bucket**, so check for existing rules first and add them to the file:
+**AWS S3.** `put-bucket-lifecycle-configuration` replaces every existing rule on the bucket, so check for existing rules first and add them to the file:
 
 ```bash
 aws s3api get-bucket-lifecycle-configuration --bucket BUCKET_NAME
@@ -480,7 +455,7 @@ EOF
 aws s3api put-bucket-lifecycle-configuration --bucket BUCKET_NAME --lifecycle-configuration file://lifecycle.json
 ```
 
-**Google Cloud Storage.** `--lifecycle-file` also **replaces the bucket's existing rules**; check with `gcloud storage buckets describe gs://BUCKET_NAME --format='json(lifecycle_config)'` first:
+**Google Cloud Storage.** `--lifecycle-file` also replaces the bucket's existing rules; check with `gcloud storage buckets describe gs://BUCKET_NAME --format='json(lifecycle_config)'` first:
 
 ```bash
 cat > lifecycle.json <<'EOF'
@@ -495,282 +470,141 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-The backup job also restores. It puts the schema on **every** node (DDL does not replicate), adds each table to the replication set, loads the data **once** so Spock replicates it, sets sequences on every node, waits until every node holds the same row counts, and finally refreshes materialized views on every node. It refuses to run unless every node is reachable and the database is **empty on every node**, so it can never merge into or overwrite data. Keep applications from writing to the database while it runs.
-
-Restore this release's newest backup:
+The backup job also restores. It creates the schema on every node, loads the data once so Spock replicates it, sets sequences, waits until every node holds the same row counts, and refreshes materialized views. It refuses to run unless every node is reachable and your database is empty on every node, so it can never merge into or overwrite data. Keep applications from writing while it runs.
 
 ```bash
-cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location LOCATION_NAME \
+# Restore this release's newest backup
+cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION \
   --env PGEDGE_ACTION=restore
+
+# Or a specific one: a file name under the prefix, or a full path inside the bucket
+cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION \
+  --env PGEDGE_ACTION=restore --env RESTORE_FILE=BACKUP_FILE_NAME
 ```
 
-Or a specific one — a file name under the prefix, or a full path inside the bucket:
-
-```bash
-cpln workload cron start RELEASE_NAME-pgedge-backup --gvc GVC_NAME --location LOCATION_NAME \
-  --env PGEDGE_ACTION=restore --env RESTORE_FILE=pgedge-RELEASE_NAME-YYYY-MM-DDTHH-MM-SSZ.dump
-```
-
-Follow the run (status `successful` or `failed`):
+Follow the run with `cpln workload cron get` (status `successful` or `failed`) and read the log for the reason:
 
 ```bash
 cpln workload cron get RELEASE_NAME-pgedge-backup --gvc GVC_NAME
 ```
 
-Read the log for the reason a run failed:
-
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-pgedge-backup", container="backup-pgedge"} |= "pgedge-backup"' --since 1h --limit 200
 ```
 
-- **Recovering into a new release** (lost cluster, new GVC): install with `backup.enabled: true` against the same bucket, then restore with `RESTORE_FILE=OLD_PREFIX/pgedge-OLD_RELEASE-….dump`.
-- **Restoring over an existing database, or retrying a restore that failed part-way**: drop your objects (tables, views, sequences, functions, types, non-public schemas) on **every** node first, connecting to each node directly. Tables in a replication set need `CASCADE` (`DROP TABLE orders CASCADE;`). Do not drop the `public` schema: it holds the template's auto-replication trigger, which a node recreates only when it is first created.
-- The archive is downloaded to the job's local disk before it is applied. For a large database, raise `backup.activeDeadlineSeconds`.
-- Ownership and `GRANT`s are not restored; every object belongs to the credentials user.
-- Only backups written by template version 3.0.0 or later can be restored this way. The `.sql.gz` files earlier versions wrote are not read by the job.
+- **Restoring over an existing database:** drop your schemas through the normal endpoint first (`DROP SCHEMA myschema CASCADE;`, and for `public`, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`). The drops replicate to every node.
+- **Retrying a restore that failed part-way:** the nodes may each hold a different part of it, so empty the database on every node separately, with replication of the drops turned off:
 
-Each node's volume is also snapshotted on `volumeset.snapshots.schedule`. Restoring a single node's volume into a running multi-master cluster has not been verified and is not a substitute for the restore above.
+  ```bash
+  cpln workload exec RELEASE_NAME-pgedge --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-pgedge-N --container pgedge -- env PGOPTIONS='-c search_path=pg_catalog,pgedge -c spock.enable_ddl_replication=off' psql -U pgedge_admin -d DATABASE -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION USERNAME;'
+  ```
 
-### Upgrading from 1.x
+  Add your other schemas to the `DROP SCHEMA` list, run it for every node in every location, then start the restore again.
+- Everything except the extensions is restored as the application user, so a restore runs no code with more rights than the application has. Triggers are switched off for the load and restored afterwards.
+- Everything restored belongs to the application user; other roles, ownership and `GRANT`s are not restored.
+- The archive is downloaded to the job's local disk first. For a large database, raise `backup.activeDeadlineSeconds`.
 
-Template versions through 1.1.1 created their own GVC, so that GVC is part of a 1.x release's manifest. Version 2.0.0 and later do not declare one — and Helm deletes what a chart stops declaring.
+### Rotating Passwords
 
-<Warning>
-**A plain `helm upgrade` from 1.x to any later version destroys the cluster.** The upgrade would delete the GVC the 1.x chart created together with every workload, volume set and identity inside it — including your data. The supported paths are [Upgrading in Place from 1.1.1](#upgrading-in-place-from-1-1-1), which keeps the GVC, or the migration below: install the current version as a new release into an existing GVC, move the data, then remove the old release.
+1. Write the secret with the new `password` and its other keys unchanged, and apply it (`cpln secret edit APP_CREDENTIALS_SECRET_NAME` does the same in your editor):
 
-The chart refuses to render when your values still carry the 1.x `gvc` key, so an upgrade that passes your old values file stops before a single API call is made:
+   ```bash
+   cat > rotate.yaml <<'EOF'
+   kind: secret
+   name: APP_CREDENTIALS_SECRET_NAME
+   type: dictionary
+   data:
+     username: myuser
+     password: NEW-STRONG-PASSWORD
+     database: mydb
+   EOF
+   cpln apply -f rotate.yaml
+   ```
 
-```text
-Error: execution error at (pgedge/templates/identity.yaml:2:4): pgedge 2.0.0: the `gvc` values key was REMOVED. This chart no longer creates a GVC -- it deploys into the GVC you install into, and `gvc.locations` moved to the top-level `locations`. DO NOT `helm upgrade` a 1.x release onto 2.0.0: the upgrade drops `kind: gvc` from the manifest and Helm deletes what a chart no longer declares, which DESTROYS that GVC and every workload, volumeset and identity inside it. Install 2.0.0 as a NEW release against an existing GVC, move your data, then uninstall the old release. See `Migrating from 1.x` in the README.
-```
+2. Redeploy the nodes and PgBouncer together:
 
-**The guard cannot cover an upgrade run with no values at all.** A 1.x release installed on pure defaults has no `gvc` key for the chart to see, so nothing fires. Do not run a plain `helm upgrade` on a 1.x release against any later chart.
-</Warning>
+   ```bash
+   cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME
+   cpln workload force-redeployment RELEASE_NAME-pgbouncer --gvc GVC_NAME
+   ```
 
-The 1.0.x credential values (`postgres.username`, `postgres.password`, `postgres.database`) are refused at render as well, with their own message, so pasting an old values file into a new install produces an error rather than a silent misconfiguration.
+3. Switch your applications to the new application password once PgBouncer has restarted in every location (`cpln workload get-deployments RELEASE_NAME-pgbouncer --gvc GVC_NAME`).
 
-<Steps>
-  <Step title="Back up the old cluster">
-    Use `backup.enabled` on the 1.x release, or take a manual `pg_dump` against one of its nodes directly, at `replica-0.OLD_RELEASE-pgedge.LOCATION_NAME.OLD_GVC.cpln.local`.
+Until PgBouncer has restarted, the old application password keeps working. While its old and new replicas overlap, logins with either password can fail for a minute or two, so plan the change for a quiet period and let applications retry. The admin password rotates the same way on the admin secret. It pauses replication between restarted and not-yet-restarted nodes until every node has restarted. `username` and `database` cannot change.
 
-    If replication on the old cluster was never switched on — which is every 1.x install that did not apply the fix below — the nodes may hold **different** data. Compare row counts per node before deciding which one to dump, or reconcile them first.
-  </Step>
-  <Step title="Choose the GVC for the new release">
-    Pick a GVC that already has every location you intend to list in `locations`. See [Prerequisites](#prerequisites).
-  </Step>
-  <Step title="Create the credentials secret and install as a new release">
-    Use a **different release name** — secret names are org-wide, so a same-named release collides with the 1.x one even in another GVC. Coming from 1.0.2 or earlier, the credentials were plain values with a published default password; choose a new password now and put it in the dictionary secret, since a fresh install creates its roles from that secret.
-  </Step>
-  <Step title="Load the data and cut over">
-    A 1.x backup is not in the format the restore job reads, so load it into the new cluster by hand, respecting the rules in [Schema Changes and DDL](#schema-changes-and-ddl): the schema on every node first, then the data on **one** node only. This manual load is not covered by the restore job, so rehearse it on a scratch release first. Then point your applications at the new pooled endpoint, `NEW_RELEASE-pgbouncer.NEW_GVC.cpln.local:5432`.
-  </Step>
-  <Step title="Uninstall the old release against the GVC you installed it into">
-    Not the GVC it created — the GVC you passed at install time is where Helm tracks the release, and uninstalling from there removes the created GVC with it.
-  </Step>
-</Steps>
+### Upgrading from 4.x
 
-#### Switching Replication On for an Existing 1.x Cluster
+In 4.x and earlier the application user was the database superuser. 5.0.0 separates the two, and a 4.x (or older) data directory is never upgraded in place. A node that finds one does not start and changes nothing on the volume. Never run `helm upgrade` from an earlier release into 5.0.0. Move with a backup and a restore into a new release:
 
-PostgreSQL 17.11 ships `output_plugin_libraries = 'pgoutput, test_decoding'`, and Spock's output plugin is not on that list. On every template version through 1.1.1 this means **no replication slot could ever be created**: each subscription sits at `down`, each node accepts writes that never leave it, and every status surface still reports healthy. The reason appears in the node's own PostgreSQL server log, not in `cpln logs`:
+1. On the old release, enable backups (see that version's README) and stop application writes. Every node must show every subscription `replicating` in `SELECT subscription_name, status FROM spock.sub_show_status();`, so the node you dump holds every write.
+2. Take a backup:
 
-```text
-ERROR:  library "spock_output" may not be used as an output plugin
-```
+   ```bash
+   cpln workload cron start OLD_RELEASE-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION
+   ```
 
-Version 2.0.0 and later write the setting into `postgresql.conf` during `initdb`, so a **fresh** install needs nothing. An existing data directory keeps the old setting, so if you are staying on 1.x while planning the migration, apply it by hand **on every node**, connecting to each node directly:
+3. Create the admin secret (see [Prerequisites](#prerequisites)) and install 5.0.0 as a new release, with backups enabled against the same bucket and the same application credentials secret. A values file from 2.x or earlier needs the changes the chart names when it refuses to render it.
+4. Restore the old release's backup (see [Restoring a Backup](#restoring-a-backup)):
 
-```bash
-psql "host=replica-0.RELEASE_NAME-pgedge.LOCATION_NAME.GVC_NAME.cpln.local user=USERNAME dbname=DATABASE" \
-  -c "ALTER SYSTEM SET output_plugin_libraries = pgoutput, test_decoding, spock_output;" \
-  -c "SELECT pg_reload_conf();"
-```
+   ```bash
+   cpln workload cron start NEW_RELEASE-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION \
+     --env PGEDGE_ACTION=restore --env RESTORE_FILE=OLD_PREFIX/pgedge-OLD_RELEASE-YYYY-MM-DDTHH-MM-SSZ.dump
+   ```
 
-<Warning>
-**The value must be unquoted here, and `pg_reload_conf()` is the whole procedure — do not restart a 1.x node to apply it.** `ALTER SYSTEM` adds the quoting for you; quoting it yourself stores a single bogus plugin literally named `"pgoutput, test_decoding, spock_output"` and the error persists (confirm with `SHOW output_plugin_libraries;` — the output must contain no quotation marks). And the pre-2.0.0 startup routine drops every replication slot that is momentarily inactive, on every peer it can reach, so restarting even one 1.x node breaks the mesh in a way that does not heal on its own. Version 2.0.0 fixes that.
-</Warning>
+5. Point applications at `NEW_RELEASE-pgbouncer.GVC_NAME.cpln.local:5432`, then uninstall the old release.
 
-Subscriptions move to `replicating` shortly after the reload. Check on every node:
+The restore reads backups made by pgedge 3.0.0 or later; a 1.x or 2.x release first upgrades to 4.0.0 by that version's documentation.
 
-```sql
-SELECT subscription_name, status FROM spock.sub_show_status();
-```
+What does not carry over: Spock state (node names, subscriptions and slots; replication sets are rebuilt from each table's primary key), the commit timestamps last-update-wins uses (every row carries the restore time), `spock.exception_log`, roles other than the application user, ownership and `GRANT`s, other databases, large objects, and `ALTER SYSTEM` settings.
 
-### Upgrading in Place from 1.1.1
+If an in-place upgrade was attempted and the nodes refuse to start, roll back with `cpln helm rollback RELEASE_NAME`; the other nodes keep serving on the old version.
 
-A plain `cpln helm upgrade` from 1.x deletes the GVC the old release created, with everything in it. These steps keep the GVC, the nodes and their data, and go straight from 1.x to 3.0.0 (no 2.x step needed):
+### Moving to Another PostgreSQL Major
 
-```bash
-cpln helm get values RELEASE_NAME > values-old.yaml
-curl -fsSLO https://raw.githubusercontent.com/controlplane-com/templates/main/scripts/keep-gvc.py
-python3 keep-gvc.py RELEASE_NAME            # shows what it will change
-python3 keep-gvc.py RELEASE_NAME --apply
-# write values-new.yaml from values-old.yaml (below)
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgedge --version 3.0.0 --gvc OLD_GVC_NAME -f values-new.yaml
-```
-
-- **`--gvc` is the GVC the old release created** (`gvc.name` in `values-old.yaml`, `pgedge-gvc` if you never set it), not the GVC you ran the original install against. A different `--gvc` starts an empty install there instead of upgrading the one that holds your data.
-- **The upgrade output must include `Skipped deletion of /org/ORG_NAME/gvc/OLD_GVC_NAME`.** If it does not, stop: the GVC was not protected.
-
-Write `values-new.yaml` from `values-old.yaml`. `cpln helm get values` returns only what you set, so write out the 1.x defaults you relied on too (the 1.1.1 default is shown):
-
-```yaml
-locations:              # was gvc.locations; same names and replicas
-  - name: aws-us-west-2
-    replicas: 3
-  - name: aws-us-east-2
-    replicas: 3
-  - name: aws-eu-central-1
-    replicas: 3
-pgbouncer:              # was pgcat; keep poolMode, defaultPoolSize, maxClientConn, resources,
-  poolMode: transaction #   minReplicas, maxReplicas; delete pgcat.image
-# delete: gvc, pgcat (the chart refuses them)
-```
-
-- If `values-old.yaml` still has `postgres.username`, `password` and `database` (1.0.x), create the credentials secret (see [Prerequisites](#prerequisites)) with exactly those values first, set `postgres.credentialsSecretName` to it and delete the three keys. If the nodes are still waiting on the new secret after the upgrade, run `cpln workload force-redeployment RELEASE_NAME-pgedge --gvc OLD_GVC_NAME`.
-- Keep `image`, `resources`, `postgres.credentialsSecretName`, `multiZone`, `volumeset`, `internal_access` and `backup` as they are. Volume snapshots now run daily by default; set `volumeset.snapshots.schedule: ""` to keep them off.
-
-Every pgEdge node restarts once, one at a time within each location (with one node per location, writes pause briefly). The `-pgcat` workload is replaced by `-pgbouncer`, so **point applications at `RELEASE_NAME-pgbouncer.OLD_GVC_NAME.cpln.local:5432`** (port unchanged). Then:
-
-- Check replication: `SELECT subscription_name, status FROM spock.sub_show_status();` on each node must show every row `replicating`. If not, apply [Switching Replication On for an Existing 1.x Cluster](#switching-replication-on-for-an-existing-1-x-cluster).
-- Run a backup: the backup format changed in 3.0.0 and the restore job reads only the new one (see [Backing Up](#backing-up)).
-
-Afterwards the GVC belongs to you rather than to the release: `cpln helm uninstall` leaves it in place, and you delete it with `cpln gvc delete OLD_GVC_NAME` when you no longer need it. Details: [the keep-gvc script documentation](https://github.com/controlplane-com/templates/blob/main/scripts/README.md).
-
-### Upgrading from 2.x
-
-Version 3.0.0 replaces the pgcat pooler with PgBouncer and makes the HAProxy failover tier permanent. **The client endpoint changes** from `RELEASE_NAME-pgcat` to `RELEASE_NAME-pgbouncer`; the port stays `5432`. The pgEdge nodes, their volumes and their data are kept.
-
-<Steps>
-  <Step title="Edit your values">
-    Rename `pgcat:` to `pgbouncer:`, and delete `image` and `routing` from that block. Delete `proxy.enabled`. The chart refuses to render while a `pgcat` key, a pgcat image, `routing` or `proxy.enabled: false` remains, so an upgrade with stale values stops before anything changes:
-
-    ```text
-    pgedge 3.0.0: the pgcat pooler was REPLACED by PgBouncer and the `pgcat` values key was removed.
-    ```
-  </Step>
-  <Step title="Optionally shorten the client gap">
-    Point applications at `RELEASE_NAME-pgedge-proxy.GVC_NAME.cpln.local:5432` first. That is HAProxy, present on any 2.2.0 install with the default `proxy.enabled: true`. It is unpooled, so keep the connection count well below what each node accepts.
-  </Step>
-  <Step title="Upgrade the release">
-    ```bash
-    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgedge \
-      --version 3.0.0 --gvc GVC_NAME -f values.yaml
-    ```
-
-    Every pgEdge node restarts once, one at a time within each location — with a single node per location, that is a write interruption of about a minute. The `RELEASE_NAME-pgcat` workload is replaced by `RELEASE_NAME-pgbouncer`, and a release that ran with `proxy.enabled: false` gains the HAProxy tier.
-  </Step>
-  <Step title="Point applications at the new endpoint">
-    `RELEASE_NAME-pgbouncer.GVC_NAME.cpln.local:5432`.
-  </Step>
-  <Step title="Take a backup">
-    Backups change format in 3.0.0 (one database, `pg_dump` custom format, `.dump`), and the restore job reads only the new format. Run a backup right after upgrading — see [Backing Up](#backing-up).
-  </Step>
-</Steps>
-
-`pgcat.routing: single-writer` has no equivalent: every location now writes to its own node, which was already the default from 2.1.0. A release still on 2.0.x routed every write to the first location's first node, so if your application depends on a single write target, plan for multi-master writes before upgrading.
-
-### Upgrading from 3.x
-
-If the release was installed at 3.0.1 or earlier, first compare `SELECT count(*)` for each table on every node (connect to each node directly) and re-insert any missing rows: a row written in the first minutes after install could miss the nodes that subscribed later, and upgrading does not copy it over.
-
-4.0.0 installs PostgreSQL 19; 3.x ran PostgreSQL 17. A data directory stays on the PostgreSQL major that created it, so **a 3.x release keeps PostgreSQL 17 when it moves to the 4.0.0 chart**: pin the image in your values file.
-
-```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgedge --version 4.0.0 --gvc GVC_NAME \
-  -f values.yaml --set image=ghcr.io/pgedge/pgedge-postgres:17-spock5-standard
-```
-
-Keep `image: ghcr.io/pgedge/pgedge-postgres:17-spock5-standard` in your values file for every later upgrade: `cpln helm upgrade` does not reuse earlier values. The console's upgrade wizard keeps the installed image for you.
-
-**If you upgrade without the pin**, nothing on the volumes changes. Each node checks its data directory before starting PostgreSQL; a node whose data is PostgreSQL 17 does not start, and logs every 30 seconds:
-
-```text
-[pgedge] node aws_us_west_2_2: REFUSING TO START: the data directory was created by PostgreSQL 17, but this image (...) runs PostgreSQL 19.
-[pgedge] node aws_us_west_2_2: PostgreSQL has NOT been started and nothing on the volume was changed. Your data is intact.
-```
-
-The upgrade stops at the first node it replaces in each location, which stays not ready in `cpln workload get-deployments RELEASE_NAME-pgedge --gvc GVC_NAME`; the other nodes keep serving on PostgreSQL 17 through HAProxy. Run the upgrade again with the pin above, and the held nodes start on PostgreSQL 17 with their data.
-
-#### Moving a 3.x Cluster to PostgreSQL 19
-
-Moving to a new PostgreSQL major is a backup and a restore into a new release, never an image change.
-
-<Steps>
-  <Step title="Prepare the old cluster">
-    On the 3.x release, enable backups (see [Backing Up](#backing-up)) and stop application writes. On every node, `SELECT subscription_name, status FROM spock.sub_show_status();` must show every row `replicating`, so the node you dump holds every write.
-  </Step>
-  <Step title="Take a backup in the first location">
-    ```bash
-    cpln workload cron start OLD_RELEASE-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION
-    ```
-  </Step>
-  <Step title="Install 4.0.0 as a new release">
-    Enable backups against the same bucket, use the same credentials secret and set the `locations` you want. Leave `image` at the 4.0.0 default.
-  </Step>
-  <Step title="Restore the old release's backup">
-    ```bash
-    cpln workload cron start NEW_RELEASE-pgedge-backup --gvc GVC_NAME --location FIRST_LOCATION \
-      --env PGEDGE_ACTION=restore --env RESTORE_FILE=OLD_PREFIX/pgedge-OLD_RELEASE-YYYY-MM-DDTHH-MM-SSZ.dump
-    ```
-  </Step>
-  <Step title="Switch applications and remove the old release">
-    Point applications at `NEW_RELEASE-pgbouncer.GVC_NAME.cpln.local:5432`, then uninstall the old release.
-  </Step>
-</Steps>
-
-To keep the release name instead: take the backup, uninstall the old release, install 4.0.0 under the same name with backups enabled against the same bucket, and restore with no `RESTORE_FILE` (the job picks the newest `pgedge-RELEASE_NAME-*.dump`). Applications are down from the uninstall until the restore finishes.
-
-**What does not carry over to the new cluster:**
-
-- Spock state: node names, subscriptions, replication slots and origins are created fresh by the new nodes. Custom replication-set memberships are not restored; every table goes into `default`, or `default_insert_only` when it has no primary key.
-- Commit timestamps used by last-update-wins: every restored row carries the time of the restore.
-- The conflict history in `spock.exception_log`.
-- Roles other than the credentials user, object ownership and `GRANT`s.
-- Databases other than the credentials database, and large objects.
-- `ALTER SYSTEM` settings on the nodes.
-- Writes made after the dump, and writes on other nodes that had not yet replicated to the node that was dumped (which is why writes stop first).
+Moving to another PostgreSQL major is the same backup and restore into a new release, never an `image` change. An upgrade that sets `image` to another major changes nothing on the volumes: the first node it replaces does not start, and the other nodes keep serving. Set `image` back and run the upgrade again.
 
 ### Scaling and Availability
 
-**What each failure needs.** Your application never has to pick another node for anything inside a location: the template handles that, and the application needs only the ordinary retry described below. The one thing the template cannot handle for you is the loss of a whole location, because the pooled endpoint always reaches the PgBouncer in the client's own location and PgBouncer has no per-location address.
+Your application never has to pick another node for anything inside a location: HAProxy handles that, and the application needs only the ordinary retry. The one thing the template cannot handle is the loss of a whole location, because a client reaches only the PgBouncer in its own location.
 
 | Failure | Handled by | What it needs |
 |---|---|---|
-| A pgEdge node | The template (the [HAProxy failover tier](#haproxy-failover-tier) moves to another local node, or to a remote location if every local node is down) | 3 nodes per location in production. New connections fail for about 3 seconds while HAProxy switches |
+| A pgEdge node | The template (HAProxy moves to another local node, or to a remote location if every local node is down) | `replicas: 3` per location in production. New connections fail for a few seconds while HAProxy switches; when the node returns, connections still open on the fallback node are closed so the location writes to one node again |
 | A PgBouncer or HAProxy replica | The template | 2 replicas of each per location (the default) |
-| An upgrade or restart of the nodes | The template (nodes restart one at a time within a location; HAProxy carries traffic) | At least 2 nodes per location. New connections fail for a few seconds when a location's `replica-0` restarts; with 1 node per location, writes stop for about a minute |
-| A whole location | The template for the database — the other locations keep serving; **your application** for its own clients | At least 2 locations, and one of: **your application running in at least 2 of them** behind a public endpoint that spans them — a workload's [canonical endpoint](/reference/workload/general#canonical-endpoint-global) already sends each request to the nearest healthy location; or, for an application in the location whose database tier is down, **connecting directly to a node in another location** at `replica-N.RELEASE_NAME-pgedge.LOCATION_NAME.GVC_NAME.cpln.local:5432` |
-
-A direct connection to a remote node is unpooled and counts against that node's 300 connections, of which the poolers can use up to `defaultPoolSize × maxReplicas × number of locations`. Keep the application's own pool small, and switch back to the pooled endpoint once its location recovers.
-
-**Retry logic your application needs.** Every row above can still fail a connection or a statement for a moment:
-
-- **Retry failed connections** with a short backoff (about 0.5–1 seconds) for 10–15 seconds. New connections fail for a few seconds while HAProxy moves off a node, and a PgBouncer replica that dies drops the connections going through it; new connections go to the other replica straight away.
-- **Retry a failed statement**, and make retried writes idempotent: a statement running on a process that fails returns an error, and may already have committed.
+| An upgrade or restart of the nodes | The template (nodes restart one at a time within a location; HAProxy carries traffic) | At least 2 nodes per location. Sessions open on a restarting node are closed (`terminating connection due to administrator command`); with 1 node per location, writes stop for about a minute |
+| A whole location | The template for the database; your application for its clients | At least 2 locations, and your application running in at least 2 of them behind a public endpoint that spans them. A workload's [canonical endpoint](https://docs.controlplane.com/reference/workload/general#canonical-endpoint-global) already sends each request to the nearest healthy location |
 
 Spock replicates asynchronously, so writes a lost location had not yet replicated reach the others when it returns.
 
-**Nodes per location.** Use at least 3 nodes per location in production so the failover tier has a local node to fail over to; a single node per location fails over to a remote location instead. All nodes in all locations are writable at all times.
+To scale, raise `replicas` or add a location and run `helm upgrade`. Add a location at the end of `locations` and never reorder the list, because a node's Snowflake node number follows its location's place in it. The upgrade first restarts every existing node, one at a time; each new node then copies the cluster from a node that is open to applications and serves once it has caught up. A new node joins only while every existing node is reachable, so while a location is down, add nodes after it returns or is removed from `locations`.
 
-**Failback.** When a failed node recovers, connections PgBouncer already holds keep using the failover target until they are recycled, so traffic returns to the local node within about 5 minutes rather than instantly.
+Lowering `replicas` or removing a location is also an upgrade that restarts every node. Each remaining node forgets the removed ones about 10 minutes after its own restart, and until then `sub_show_status()` can still list them. A removed node's volume stays in the volume set, and raising `replicas` again reuses it; that node rebuilds itself.
 
-**Upgrades and restarts.** A change that restarts the node workload restarts the nodes one at a time within each location, while locations restart in parallel. With at least 2 nodes per location the failover tier carries traffic throughout; with a single node per location every location loses its node together, so plan a write interruption of about a minute. Data is preserved on each node's volume, and the mesh reconciles itself on boot.
+Change the node count only with `helm upgrade`. `cpln workload stop` and `start` replace the per-location replica count of the pgEdge workload with platform defaults; if they were used, run `helm upgrade` with your values again.
 
-<Warning>
-**Self-repair restores replication, not history.** When a broken subscription is rebuilt, replication resumes from the current position — rows written on a node while its subscription was down are **not** backfilled, and a node that took writes while cut off needs those rows reconciled by hand.
-</Warning>
+#### Node Outages
 
-**Growing or shrinking the cluster.** Changing `locations` after data exists is not a verified path. The template creates subscriptions without initial synchronization, so a node added to a cluster that already holds data starts without its tables and rows and receives only changes made after it joins. Plan the final topology before loading data, or rebuild through a new release and a [restore](#restoring-a-backup). If you remove a location from the GVC, remove it from `locations` in the same change; otherwise every node logs a `WARNING` about the missing location on each restart.
+A node that is down misses changes; each peer keeps the WAL it needs, up to `postgres.maxSlotWalKeepSize` (default `4GB`). A node that returns within that limit catches up by itself and serves again once it is in sync. A node that fell further behind is rebuilt from a peer when it returns. A single transaction that writes more than this limit can do the same to a peer that is lagging, so load large data sets in batches. A value of `"-1"` keeps WAL without limit, at the risk of filling the peers' volumes during a long outage.
 
-**Seeing which node serves a location.** HAProxy's stats page shows which node is active, which are backups, and which are `UP` or `DOWN`:
+#### Rebuilding a Node
+
+A node rebuilds itself, copying the cluster from a peer that is in sync, when it can no longer catch up (an outage beyond the WAL limit), when its volume was restored from an older snapshot, or when an earlier join did not finish. While it rebuilds it serves no application traffic, and its previous data is kept in `/pgvol/pgdata.before-reseed` until the rebuild succeeds. With no peer in sync to copy from, it keeps its data and waits.
+
+Never restore one node's volume from a snapshot to recover data: the node sees it is behind its peers and rebuilds from them, discarding what the snapshot held. Recover data with [Restoring a Backup](#restoring-a-backup).
+
+If every node needs a rebuild at once, the first node of `locations[0]` serves again after 5 minutes and the others rebuild from it, losing the writes only they held.
+
+To rebuild a node by hand, use it only on a node whose subscriptions on its peers show `replicating`; writes it holds that no peer has received are discarded. Replace `N` with the node's index:
 
 ```bash
-cpln port-forward RELEASE_NAME-pgedge-proxy 8405:8405 --gvc GVC_NAME
+cpln workload exec RELEASE_NAME-pgedge --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-pgedge-N --container pgedge -- sh -c 'echo "requested by operator" > /pgvol/pgedge-reseed'
 ```
 
-Then open `http://localhost:8405/stats` in a browser.
+```bash
+cpln workload replica stop RELEASE_NAME-pgedge --gvc GVC_NAME --location LOCATION_NAME --replica-name RELEASE_NAME-pgedge-N
+```
 
-**Storage.** Each node's volume starts at `volumeset.capacity` GiB. Enable `volumeset.autoscaling` to grow volumes automatically up to `maxCapacity`; the volume set is never shrunk by the template.
+The stop takes effect within about 2 minutes; run it once.
 
 ### Troubleshooting
 
@@ -778,7 +612,7 @@ Then open `http://localhost:8405/stats` in a browser.
   <Accordion title="The deployment never starts and cpln logs returns nothing">
     **Symptom:** no replica ever becomes ready, and `cpln logs` for the node, PgBouncer or HAProxy workload returns zero lines.
 
-    **Cause:** the credentials secret named by `postgres.credentialsSecretName` does not exist, so the container is never started and has nothing to log.
+    **Cause:** a credentials secret named by `postgres.credentialsSecretName` or `postgres.adminCredentialsSecretName` does not exist, so the container is never started and has nothing to log.
 
     **Fix:** read the message, which names the missing secret:
 
@@ -786,118 +620,112 @@ Then open `http://localhost:8405/stats` in a browser.
     cpln workload get-deployments RELEASE_NAME-pgedge --gvc GVC_NAME -o yaml
     ```
 
-    Create the secret as described in [Prerequisites](#prerequisites). The deployment recovers on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME`.
+    Create the secret as described in [Prerequisites](#prerequisites). The deployment recovers on its own within about 10 minutes, or run `cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME`.
   </Accordion>
-  <Accordion title="Nodes restart with FATAL locations declared in values are not in GVC">
+  <Accordion title="Nodes exit with FATAL locations declared in values are not in GVC">
     **Symptom:** the install succeeds, but the node containers exit and restart, and the node logs show:
 
     ```text
-    [pgedge] FATAL: locations declared in values are not in GVC 'GVC_NAME': aws-eu-central-1
-    [pgedge] GVC 'GVC_NAME' has: aws-us-west-2 aws-us-east-2
+    [pgedge] aws_us_west_2_0: FATAL: locations declared in values are not in GVC 'GVC_NAME': aws-eu-central-1 (GVC has: ...)
     ```
 
-    **Cause:** `locations` names a location the GVC does not have. The platform does not validate this at install, so the nodes check it themselves at startup and refuse to initialize a cluster whose declared members can never exist.
+    **Cause:** `locations` names a location the GVC does not have. The platform does not validate this at install. Nodes that already hold data only log a warning and keep serving.
 
-    **Fix:** either add the location to the GVC or remove it from `locations`, then upgrade the release. Read the lines with a server-side filter:
-
-    ```bash
-    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-pgedge"} |= "[pgedge]"' --limit 50 --since 10m
-    ```
-
-    A node that has **already** initialized logs `[pgedge] WARNING: locations declared in values are not in GVC` instead and keeps serving, so this check never takes down a running cluster. A line reading `[pgedge] WARNING: could not read the location list of GVC` means the check could not run at all and was skipped — verify the GVC's locations yourself with `cpln gvc get GVC_NAME -o yaml`.
+    **Fix:** add the location to the GVC, or remove it from `locations`, then run `helm upgrade`.
   </Accordion>
-  <Accordion title="helm upgrade fails with the pgcat pooler was REPLACED by PgBouncer">
-    **Symptom:** an upgrade to 3.0.0 stops at render with `pgedge 3.0.0: the pgcat pooler was REPLACED by PgBouncer`, `proxy.enabled was REMOVED`, `pgbouncer.routing does not exist` or `pgbouncer.image is a pgcat image`.
+  <Accordion title="REFUSING TO START: this data directory was created by pgedge 4.x or earlier">
+    **Symptom:** a node does not start and logs `REFUSING TO START: this data directory was created by pgedge 4.x or earlier, where the application user is the database superuser.`
 
-    **Cause:** your values file still carries 2.x keys. Nothing was changed — the chart refuses before any resource is touched.
+    **Cause:** the release was upgraded in place from 4.x or earlier. The data directory is not changed.
 
-    **Fix:** edit the values as described in [Upgrading from 2.x](#upgrading-from-2-x) and run the upgrade again.
+    **Fix:** run `cpln helm rollback RELEASE_NAME`, then move with a backup and restore into a new release. See [Upgrading from 4.x](#upgrading-from-4-x).
   </Accordion>
-  <Accordion title="Connections fail with unsupported startup parameter in options">
-    **Symptom:** a client that sets `options` (for example `PGOPTIONS='-c some_setting=value'`) is refused at connect with `unsupported startup parameter in options`.
+  <Accordion title="REFUSING TO START: the data directory was created by PostgreSQL 19">
+    **Symptom:** after changing `image`, the first replaced node does not start and logs `REFUSING TO START: the data directory was created by PostgreSQL 19, but this image (...) runs PostgreSQL 20.`
 
-    **Cause:** PgBouncer passes only a fixed list of settings through `options`; see [PgBouncer Connection Pooler](#pgbouncer-connection-pooler).
+    **Cause:** a release stays on the PostgreSQL major its data was created with.
 
-    **Fix:** remove the setting from `options` and set it with `ALTER ROLE … SET` on every node, or with `SET` at the start of the session in `session` mode.
+    **Fix:** set `image` back and upgrade again. See [Moving to Another PostgreSQL Major](#moving-to-another-postgresql-major).
   </Accordion>
-  <Accordion title="CREATE TABLE fails with cannot be added to replication set default">
-    **Symptom:**
+  <Accordion title="A node stays initializing after multiZone was turned off">
+    **Symptom:** a node stays `initializing` after an upgrade.
 
-    ```text
-    ERROR:  table events cannot be added to replication set default
-    DETAIL:  table does not have PRIMARY KEY and given replication set is configured to replicate UPDATEs and/or DELETEs
-    ```
+    **Cause:** `multiZone` was turned off after it had been on, and the node's volume is in another zone.
 
-    **Cause:** the template adds every new table to the `default` replication set, which replicates `UPDATE` and `DELETE`; Spock cannot do that for a table without a primary key.
-
-    **Fix:** give the table a `PRIMARY KEY` — a `uuid` column with `DEFAULT gen_random_uuid()` is the recommended shape (see [Primary Keys](#primary-keys)).
-  </Accordion>
-  <Accordion title="A table exists on one node only or rows written on one node never appear on the others">
-    **Symptom:** a table you created is missing on other nodes, or the other nodes' subscriptions stop at `down` after you created it.
-
-    **Cause:** DDL does not replicate. A plain `CREATE TABLE` applied to one node only, or `spock.replicate_ddl()` was run without the follow-up `spock.repset_add_table()` on the other nodes.
-
-    **Fix:** follow [Schema Changes and DDL](#schema-changes-and-ddl) — create the table on every node directly, or broadcast it and then add it to the replication set on every other node. Confirm with `SELECT * FROM spock.tables WHERE relname = 'TABLE_NAME';` on each node.
-  </Accordion>
-  <Accordion title="spock.sub_show_status() shows subscriptions down">
-    **Symptom:** `SELECT subscription_name, status FROM spock.sub_show_status();` returns `down` for one or more rows, and writes made on one node do not appear on another.
-
-    **Causes and fixes, in order of likelihood:**
-
-    - **A node that is still booting or restarting** — the mesh reconciles itself on boot. Give it a few minutes and re-check; rows written while a subscription was down are not backfilled (see [Scaling and Availability](#scaling-and-availability)).
-    - **A table created on one node only** — see the entry above.
-    - **A 1.x data directory** — the server log (not `cpln logs`) shows `library "spock_output" may not be used as an output plugin`. Apply the fix under [Switching Replication On for an Existing 1.x Cluster](#switching-replication-on-for-an-existing-1-x-cluster).
-  </Accordion>
-  <Accordion title="A restore fails with already has objects or no backups of release">
-    **Symptom:** `cpln workload cron get` shows the restore run `failed`, and the backup job's log reads one of:
-
-    ```text
-    [pgedge-backup] FATAL: node replica-0.RELEASE_NAME-pgedge.LOCATION_NAME.GVC_NAME.cpln.local already has 10 object(s) (tables, views, sequences, functions, types or schemas) in 'mydb'. Restore only into an empty database: install a new release, or drop them on EVERY node first.
-    [pgedge-backup] FATAL: no backups of release 'RELEASE_NAME' (pgedge-RELEASE_NAME-*.dump) under aws://BUCKET/PREFIX/ -- set RESTORE_FILE to restore another release's backup
-    ```
-
-    **Cause:** the restore runs only into a database that is empty on every node, and without `RESTORE_FILE` it picks only this release's own backups. It refused before changing anything.
-
-    **Fix:** drop your objects on every node as described in [Restoring a Backup](#restoring-a-backup), or set `RESTORE_FILE` to the backup you want — for another release's backup, the path inside the bucket.
-  </Accordion>
-  <Accordion title="PgBouncer exits with database name pgbouncer is reserved">
-    **Symptom:** the `RELEASE_NAME-pgbouncer` replicas restart, and their log shows `[pgbouncer] FATAL: database name 'pgbouncer' is reserved for PgBouncer's admin console; use another name in your credentials secret`.
-
-    **Cause:** the `database` entry of your credentials secret is `pgbouncer`.
-
-    **Fix:** use a different database name. The nodes create the database on first boot, so on an install that has already initialized, reinstall under a new release with the corrected secret.
-  </Accordion>
-  <Accordion title="A node stays initializing after an upgrade">
-    **Symptom:** after a `helm upgrade`, a node in a location never becomes ready, the rollout stops at that node, and the workload status shows `Replica N is initializing`.
-
-    **Cause:** `multiZone` was on and is now off, often because the upgrade did not pass it again. The node's volume is in a different zone from the others, and without `multiZone` the node cannot be scheduled there.
-
-    **Fix:** upgrade again with `multiZone: true` and your other values, then restart the nodes:
+    **Fix:** upgrade again with `multiZone: true`, then run:
 
     ```bash
     cpln workload force-redeployment RELEASE_NAME-pgedge --gvc GVC_NAME
     ```
+  </Accordion>
+  <Accordion title="pgedge: CREATE INDEX CONCURRENTLY does not replicate to the other nodes">
+    **Symptom:** a migration fails with this error.
 
-    The node keeps its data and rejoins the cluster.
+    **Cause:** Spock does not replicate concurrent index builds, so the statement is refused for the application user.
+
+    **Fix:** use plain `CREATE INDEX`, or run the concurrent statement as `pgedge_admin` on every node. See [Schema Changes and DDL](#schema-changes-and-ddl).
+  </Accordion>
+  <Accordion title="pgedge: CREATE TABLE with spock.enable_ddl_replication off would change this node only">
+    **Symptom:** a schema change fails with this error.
+
+    **Cause:** a Spock DDL setting was switched off in the session.
+
+    **Fix:** leave `spock.enable_ddl_replication`, `spock.include_ddl_repset` and `spock.allow_ddl_from_functions` at their defaults.
+  </Accordion>
+  <Accordion title="pgedge: constraint ... calls ..., which is not allowed there">
+    **Symptom:** a `CHECK` constraint, index expression, generated column or trigger is refused, with a hint to use an ordinary `BEFORE INSERT OR UPDATE` trigger.
+
+    **Cause:** the application's own functions are not allowed in those places.
+
+    **Fix:** enforce the rule in an ordinary trigger, or use plain built-in functions only. See [Functions in Constraints and Indexes](#functions-in-constraints-and-indexes).
+  </Accordion>
+  <Accordion title="unsupported startup parameter in options">
+    **Symptom:** a connection is refused with `unsupported startup parameter in options`.
+
+    **Cause:** the client passed a setting in `options` that PgBouncer does not apply.
+
+    **Fix:** pass only the settings listed under [PgBouncer Connection Pooler](#pgbouncer-connection-pooler), or run `SET` after connecting.
+  </Accordion>
+  <Accordion title="SASL authentication failed during a password change">
+    **Symptom:** some logins fail for a minute or two after rotating the application password.
+
+    **Cause:** old and new PgBouncer replicas overlap while they restart.
+
+    **Fix:** let applications retry. See [Rotating Passwords](#rotating-passwords).
+  </Accordion>
+  <Accordion title="pg_hba.conf rejects connection lines in a node log">
+    **Symptom:** a starting node logs `pg_hba.conf rejects connection` for the application user.
+
+    **Cause:** the node refuses application logins until it serves, and these are HAProxy's health checks.
+
+    **Fix:** none needed; they stop once the node serves.
+  </Accordion>
+  <Accordion title="A node logs serving, but not in sync">
+    **Symptom:** a node that is already serving logs `serving, but not in sync`.
+
+    **Cause:** a peer's subscription is down or replication is lagging. A serving node keeps serving.
+
+    **Fix:** check subscriptions with the query in [Administrative Access](#administrative-access). A node that cannot catch up is rebuilt automatically; see [Rebuilding a Node](#rebuilding-a-node).
   </Accordion>
 </AccordionGroup>
 
 ## Important Notes
 
-- **Your application must retry failed connections and statements** — without it, every upgrade and replica restart shows up as errors in your app. Retry with a short backoff for 10–15 seconds and make retried writes idempotent; see [Scaling and Availability](#scaling-and-availability).
-- **A 3.x release must pin `image: ghcr.io/pgedge/pgedge-postgres:17-spock5-standard` on upgrade, or the first replaced node in each location refuses to start.** The other nodes keep serving; keep the pin in your values on every later upgrade. Moving to PostgreSQL 19 is a backup and restore into a new release. See [Upgrading from 3.x](#upgrading-from-3-x).
-- **3.0.0 changes the client endpoint** to `RELEASE_NAME-pgbouncer`, and backups change format — take a backup right after upgrading. See [Upgrading from 2.x](#upgrading-from-2-x).
-- **Never run a plain `helm upgrade` on a 1.x release against any later version** — it deletes the GVC the 1.x chart created and everything in it. Follow [Upgrading in Place from 1.1.1](#upgrading-in-place-from-1-1-1), or migrate to a new release: [Upgrading from 1.x](#upgrading-from-1-x).
-- **The GVC must already contain every location you list**, and may contain more. A missing location is not caught at install — the nodes exit with `[pgedge] FATAL: locations declared in values are not in GVC ...`. Locations you do not list start nothing.
-- **DDL does not replicate** — create every table on every node (or broadcast it and add it to the replication set on the others), and give every table a `PRIMARY KEY` or `CREATE TABLE` fails outright.
-- **Use at least 3 nodes per location in production**, and at least 2 for upgrades without a write interruption.
-- **Surviving a location loss needs your application in at least 2 locations, or a direct connection to a remote node** — clients reach only their own location's PgBouncer. See [Scaling and Availability](#scaling-and-availability).
-- **With `internal_access.type: workload-list`, list only your clients** — the release's own workloads are added for you.
-- **Fix the topology before loading data** — nodes added to a cluster that already holds data do not receive existing rows.
-- **Rotating the database password is not a supported path in this version.** The password is written into each node's Spock node and subscription definitions when they are created, so changing the secret alone would break replication; plan a new release and a restore if you must rotate.
-- **Never turn `multiZone` off once it has been on** — nodes whose volumes are in another zone stop scheduling. Keep `multiZone: true` on every `helm upgrade`; see [Locations and Replicas](#locations-and-replicas).
-- **Release names must be unique per org** — secrets are org-wide, so two releases with the same name collide even in different GVCs.
-- **Conflict resolution is last-update-wins** by commit timestamp. Route writes for a given entity to one node in your application if you need stronger guarantees.
+- **Your application must retry failed connections and statements.** Otherwise every upgrade and node restart shows up as errors. See [Connecting](#connecting).
+- **Applications connect as a regular user, not a superuser.** Administrative work is done as `pgedge_admin` from inside a node. See [Administrative Access](#administrative-access).
+- **Moving from 4.x or earlier, or to another PostgreSQL major, is a backup and a restore into a new release.** Never `helm upgrade` across. See [Upgrading from 4.x](#upgrading-from-4-x).
+- **Give every table a primary key.** Without one, `UPDATE` and `DELETE` do not replicate. Prefer `uuid` or Snowflake keys. See [Primary Keys](#primary-keys).
+- **Run schema changes against one node only, and avoid `CREATE INDEX CONCURRENTLY`.** Use plain `CREATE INDEX`. See [Schema Changes and DDL](#schema-changes-and-ddl).
+- **Conflict resolution is last-update-wins**, and unique constraints other than the primary key are checked per node. See [Unique Constraints and Conflicts](#unique-constraints-and-conflicts).
+- **Add locations at the end of `locations` and never reorder the list.** The cluster has at most 16 nodes.
+- **Never restore a single node's volume snapshot.** Rebuild the node or restore a backup. See [Rebuilding a Node](#rebuilding-a-node).
+- **After a password change, redeploy the nodes and PgBouncer together,** then switch applications. See [Rotating Passwords](#rotating-passwords).
+- **The GVC must contain every location you list** (it may contain more).
+- **Use at least 3 replicas per location** in production, and at least 2 for upgrades without a write interruption.
+- **Surviving a location loss needs your application in at least 2 locations.** Clients reach only their own location's PgBouncer. See [Scaling and Availability](#scaling-and-availability).
+- **Never turn `multiZone` off once it has been on.** See [Locations and Replicas](#locations-and-replicas).
+- **Release names must be unique per organization.** Secrets are org-wide.
+- **`pg_cron` is not loaded and large objects are not supported.** See [What the Application User Can Do](#what-the-application-user-can-do).
 
 ## External References
 
@@ -911,10 +739,11 @@ Then open `http://localhost:8405/stats` in a browser.
     <Card title="PgBouncer Configuration" icon="book" href="https://www.pgbouncer.org/config.html">
     Pool modes, connection limits and startup parameters
     </Card>
-    <Card title="PgBouncer Usage and Admin Console" icon="terminal" href="https://www.pgbouncer.org/usage.html">
-    Admin console commands such as SHOW POOLS and RECONNECT
+    <Card title="PostgreSQL Documentation" icon="book" href="https://www.postgresql.org/docs/">
+    Reference for PostgreSQL 19
     </Card>
     <Card title="pgEdge Template" icon="github" href="https://github.com/controlplane-com/templates/tree/main/pgedge">
     View the source files, default values, and chart definition
     </Card>
 </CardGroup>
+
