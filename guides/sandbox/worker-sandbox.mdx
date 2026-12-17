@@ -59,28 +59,29 @@ A task is: open a session, put the inputs in, run the command, take the outputs 
   </Tab>
   <Tab title="CLI">
     ```bash
-    # 1. A session with its own Python image; the server names it task-1-<worker key> and prints the name once
+    # 1. A session with its own Python image. The server appends the worker key to the prefix:
+    #    use the name it prints (task-1-5f2a9c01 here) in every later command
     cpln sandbox session create --worker my-agent --prefix task-1 --image python:3.12-slim --org my-org
 
     # 2. Inputs in
-    cpln cp ./task.py my-agent:task.py --session task-1-5f2a9c01 --org my-org
-    cpln cp ./data/ my-agent:data --session task-1-5f2a9c01 --org my-org
+    cpln sandbox session cp ./task.py :task.py --session task-1-5f2a9c01 --org my-org
+    cpln sandbox session cp ./data/ :data --session task-1-5f2a9c01 --org my-org
 
     # 3. Run it; output streams here and the exit code is the CLI's
-    cpln sandbox session exec task-1-5f2a9c01 --worker my-agent --org my-org -- python3 task.py
+    cpln sandbox session exec task-1-5f2a9c01 --org my-org -- python3 task.py
 
     # 4. Outputs out
-    cpln cp my-agent:result.json ./result.json --session task-1-5f2a9c01 --org my-org
+    cpln sandbox session cp :result.json ./result.json --session task-1-5f2a9c01 --org my-org
 
     # 5. Done
-    cpln sandbox session delete task-1-5f2a9c01 --worker my-agent --org my-org
+    cpln sandbox session delete task-1-5f2a9c01 --org my-org
     ```
 
-    With `--session`, the remote side of `cpln cp` is `<sandbox>:<path>`, resolved inside the session's workspace. Directories copy whole. `session exec` takes `--stdin` (`-i`) to forward your standard input to the command.
+    With `--session`, the session side of `cp` is `:<path>`, resolved inside the session's workspace. Directories copy whole. The full name finds the worker sandbox on its own; `--worker my-agent` names it explicitly. `session exec` takes `--stdin` (`-i`) to forward your standard input to the command.
   </Tab>
 </Tabs>
 
-A process keeps running if you disconnect; `cpln sandbox session processes task-1-5f2a9c01 --worker my-agent` lists what is still going, and `cpln sandbox session signal task-1-5f2a9c01 --worker my-agent --process <pid>` stops it (SIGTERM by default; `--signal SIGKILL` to force).
+A process keeps running if you disconnect; `cpln sandbox session processes task-1-5f2a9c01` lists what is still going, and `cpln sandbox session signal task-1-5f2a9c01 --process <pid or tag>` stops it (SIGTERM by default; `--signal SIGKILL` to force).
 
 ### Pick what the task runs in
 
@@ -99,12 +100,43 @@ On the CLI these are `--image`, `--runtime`, `--memory`, `--port`, `--logging wo
   Under `runsc`, exceeding the memory limit ends the whole session (the next command answers `409 session container is stopped`). Under `runc` only the offending process is killed. Size gVisor limits for the whole task.
 </Warning>
 
+## Check out a repository and run its tests
+
+The most common agent task: get the code into a session, run the tests, read the result. There are two ways to get the code in.
+
+**Upload it from where your backend already has it.** Send the tree as a tar body to `/_api/fs/archive`; it is extracted under the path you name, inside the session workspace. A relative `cwd` on the command resolves inside the workspace too:
+
+```bash
+git archive --format=tar HEAD | curl -s -X POST "$EP/_api/fs/archive?session=task-1-5f2a9c01&path=repo" \
+  -H "X-Access-Token: $TOKEN" -H "Content-Type: application/x-tar" --data-binary @-
+# {"extracted": 42}
+
+curl -sN -X POST "$EP/_api/process/start" \
+  -H "X-Access-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"session": "task-1-5f2a9c01", "cmd": "sh", "args": ["-c", "pip install -q -r requirements.txt && python3 -m pytest -q"], "cwd": "repo", "tag": "tests"}'
+```
+
+From the CLI, `cpln sandbox session cp ./repo/ :repo --session task-1-5f2a9c01` copies a local directory the same way. `GET /_api/fs/archive?path=repo` streams the tree back as a tar, for example to collect the files the agent changed.
+
+**Clone it inside the session.** The session needs `git`. The worker's own root filesystem has it, along with `python3`, `pip`, and `venv`, so a session created without an `image` can clone and test directly; an image session needs `git` in its image. For a private repository, keep the token out of the request and out of the workspace: store it in a [secret](/reference/secret), give the worker sandbox an [identity](/reference/identity) that can `reveal` the secret, and reference it in the session's `envs`. The worker resolves the reference when it creates the session; the session record keeps only the reference.
+
+```bash
+cpln sandbox session create --worker my-agent --prefix pr-1432 --env GH_TOKEN=cpln://secret/github.token --org my-org
+
+cpln sandbox session exec pr-1432-5f2a9c01 --org my-org -- sh -c '
+  git -c credential.helper="!f() { echo username=x-access-token; echo \"password=\$GH_TOKEN\"; }; f" \
+    clone --depth 1 https://github.com/acme/api.git repo &&
+  cd repo && python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt && .venv/bin/python -m pytest -q'
+```
+
+Commands in a session without an image run as `devuser`, so install packages into a virtual environment as shown. The credential helper hands the token to `git` for this one command, so it is not written into `repo/.git/config`. Set the identity on the worker sandbox before you create sessions on it: changing `spec.identityLink` restarts the sandbox, which ends the sessions it holds.
+
 ## Open a shell in a session
 
 For a look around, or to let a person drive what the agent set up:
 
 ```bash
-cpln sandbox session connect task-1-5f2a9c01 --worker my-agent --org my-org
+cpln sandbox session connect task-1-5f2a9c01 --org my-org
 ```
 
 You get `bash` when the session's image has it, `sh` otherwise. For a single command, use `cpln sandbox session exec`.
@@ -119,7 +151,7 @@ A session that serves a port, say a dev server on 3000, has its own URL. Each se
   </Tab>
   <Tab title="CLI">
     ```bash
-    cpln sandbox session preview task-1-5f2a9c01 --worker my-agent --port 3000 --org my-org
+    cpln sandbox session preview task-1-5f2a9c01 --port 3000 --org my-org
     ```
 
     Opens your browser. `--print-url` prints a link instead; it opens one browser once and expires in 60 seconds.
@@ -137,11 +169,11 @@ To publish a session's ports to anyone with the URL, create it with `preview: pu
   <Tab title="CLI">
     ```bash
     cpln sandbox session get --worker my-agent --include-ended --org my-org
-    cpln sandbox session logs task-1-5f2a9c01 --worker my-agent --org my-org
-    cpln sandbox session logs task-1-5f2a9c01 --worker my-agent --tail --org my-org
-    cpln sandbox session logs task-1-5f2a9c01 --worker my-agent --source stderr --search Traceback --org my-org
-    cpln sandbox session processes task-1-5f2a9c01 --worker my-agent --org my-org
-    cpln sandbox session metrics task-1-5f2a9c01 --worker my-agent --points 60 --org my-org
+    cpln sandbox session logs task-1-5f2a9c01 --org my-org
+    cpln sandbox session logs task-1-5f2a9c01 -f --org my-org
+    cpln sandbox session logs task-1-5f2a9c01 --source stderr --search Traceback --org my-org
+    cpln sandbox session processes task-1-5f2a9c01 --org my-org
+    cpln sandbox session metrics task-1-5f2a9c01 --points 60 --org my-org
     ```
 
     Without `--worker`, `session get --include-ended` asks every worker sandbox live and wakes scaled-to-zero ones.
@@ -153,8 +185,8 @@ Every session's log records its lifecycle (created, each process started and exi
 ## Clean up
 
 ```bash
-cpln sandbox session delete task-1-5f2a9c01 --worker my-agent --org my-org   # one task
-cpln sandbox worker delete my-agent --org my-org                            # the whole sandbox and its home volume
+cpln sandbox session delete task-1-5f2a9c01 --org my-org   # one task
+cpln sandbox worker delete my-agent --org my-org           # the whole sandbox and its home volume
 ```
 
 Deleting a session is idempotent. Deleting the sandbox takes its session logs with it; what the Console archived from the platform's stores stays readable. A sandbox you keep around suspends itself a few minutes after the last session goes quiet and wakes on the next call.
