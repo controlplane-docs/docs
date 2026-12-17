@@ -32,8 +32,8 @@ The `locations` list is the topology, not just placement: its length selects the
 |---|---|---|---|
 | Workload | `RELEASE_NAME-clickhouse-server` | ClickHouse server (stateful); the replica count per location comes from `locations`. Native protocol on port `9000`, HTTP on `8123`, inter-server on `9009` | — |
 | Workload | `RELEASE_NAME-clickhouse-keeper` | ClickHouse Keeper (stateful), the Raft coordination service; one replica in each of the first three locations. Client port `9181`, Raft port `9234` | Cluster modes only |
-| Volume set | `RELEASE_NAME-clickhouse-server-vs` | Server metadata, `store/` and object-storage disk metadata at `/var/lib/clickhouse` (10 GiB by default); a final snapshot is kept for 7 days on deletion | — |
-| Volume set | `RELEASE_NAME-clickhouse-keeper-vs` | Keeper Raft log and snapshots (10 GiB by default); a final snapshot is kept for 7 days on deletion | Cluster modes only |
+| Volume set | `RELEASE_NAME-clickhouse-server-vs` | Server metadata, `store/` and object-storage disk metadata at `/var/lib/clickhouse` (10 GiB by default); snapshotted daily, and a final snapshot is kept on deletion | — |
+| Volume set | `RELEASE_NAME-clickhouse-keeper-vs` | Keeper Raft log and snapshots (10 GiB by default); snapshotted daily, and a final snapshot is kept on deletion | Cluster modes only |
 | Secret | `RELEASE_NAME-clickhouse-server-startup` | Server startup script, mounted as a file | — |
 | Secret | `RELEASE_NAME-clickhouse-keeper-startup` | Keeper startup script, mounted as a file | Cluster modes only |
 | Secret | `RELEASE_NAME-clickhouse-s3-config` | Storage configuration for the selected bucket `provider`; the name ends in `-s3-config`, `-gcs-config`, `-azure-config` or `-hetzner-config` and exactly one is created | Not created with `provider: local` |
@@ -108,7 +108,7 @@ Complete the steps for exactly one provider. Only the active provider's values a
 Set `provider: local`. ClickHouse keeps every table on the server volume set at `/var/lib/clickhouse` with its built-in `default` storage policy, so there is no `s3_main` policy and no storage configuration secret. Size the volume for all of your data with `volumeset.server.capacity`, and raise it with `helm upgrade` when it fills. Use `local` for a single node: one location with one replica.
 
 <Warning>
-There is no scheduled snapshot or backup with `local`. The server volume is the only copy of your data. Uninstalling keeps one final snapshot of the volume for 7 days. Export or copy anything you cannot afford to lose.
+The server volume is the only copy of your data with `local`. The daily volume snapshots (`volumeset.snapshots`) are its only backup; the chart has no logical backup of its own. Keep the schedule on, and export or copy anything you cannot afford to lose.
 </Warning>
 
 #### AWS S3
@@ -156,9 +156,13 @@ ClickHouse reaches GCS over its S3-compatible interface, which requires an inter
 
 1. Create a GCS bucket. Set `gcp.bucket` to its name.
 
-2. In the Google Cloud console, open **Cloud Storage → Settings → Interoperability** and choose **Create a key for a service account**. Create a new service account (or pick one) and grant it the **Storage Object Admin** (`roles/storage.objectAdmin`) role.
+2. Under **IAM & Admin → Service Accounts**, create a service account. Grant it **no** project role: a project-level role reaches every bucket in the project.
 
-3. Store the HMAC pair in a [dictionary secret](/guides/create-secret/dictionary) holding exactly the keys `accessKeyId` and `secretAccessKey`, and set `gcp.credentialsSecretName` to its name:
+3. Open the bucket, go to **Permissions → Grant access**, enter the service account's email and assign the role **Storage Object Admin**. Granted on the bucket, it covers only that bucket's objects.
+
+4. In Cloud Storage, go to **Settings → Interoperability**, choose **Create a key for a service account** and select the service account from step 2.
+
+5. Store the HMAC pair in a [dictionary secret](/guides/create-secret/dictionary) holding exactly the keys `accessKeyId` and `secretAccessKey`, and set `gcp.credentialsSecretName` to its name:
 
 ```bash
 cpln secret create-dictionary --name GCS_CREDENTIALS_SECRET_NAME \
@@ -175,11 +179,12 @@ gcloud storage buckets create gs://YOUR_BUCKET_NAME --location=NAM4
 
 gcloud iam service-accounts create clickhouse-storage
 
-gcloud projects add-iam-policy-binding $(gcloud config get-value project) \
+# Bucket-level binding: the key can reach this bucket's objects and nothing else in the project
+gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET_NAME \
   --member="serviceAccount:clickhouse-storage@$(gcloud config get-value project).iam.gserviceaccount.com" \
   --role="roles/storage.objectAdmin"
 
-gsutil hmac create clickhouse-storage@$(gcloud config get-value project).iam.gserviceaccount.com
+gcloud storage hmac create clickhouse-storage@$(gcloud config get-value project).iam.gserviceaccount.com
 ```
 
 #### Azure Blob Storage
@@ -239,7 +244,7 @@ With the prerequisites in place, install into your existing GVC. The default pro
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/clickhouse \
-  --version 3.1.0 --gvc GVC_NAME \
+  --version 3.2.0 --gvc GVC_NAME \
   --set database.credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set aws.bucket=BUCKET_NAME \
   --set aws.region=BUCKET_REGION \
@@ -371,9 +376,14 @@ volumeset:
     capacity: 10 # initial capacity in GiB (minimum is 10)
   keeper:
     capacity: 10 # initial capacity in GiB (minimum is 10) - cluster modes only
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
-With a bucket provider, the volume sets hold metadata and Keeper state, not table data — that lives in your bucket. With `provider: local`, the server volume holds all table data, so size `volumeset.server.capacity` for it. Both take a final snapshot when deleted, kept for 7 days.
+With a bucket provider, the volume sets hold metadata and Keeper state, not table data — that lives in your bucket. With `provider: local`, the server volume holds all table data, so size `volumeset.server.capacity` for it.
+
+`volumeset.snapshots` covers the server volume set and, in cluster modes, the Keeper volume set. The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume sets (uninstall) takes a final snapshot whatever the schedule.
 
 ### Server and Keeper
 
@@ -468,7 +478,7 @@ ENGINE = Distributed(my_cluster, currentDatabase(), events_local, rand());
 
 ### Backing Up
 
-The template ships no backup job. With `provider: local`, the server volume is the only copy of your data and the chart takes no snapshots while the release runs, so use `BACKUP` (below) to keep a copy. With a bucket provider, table data lives in your bucket and the volume set holds only metadata and the object-storage disk metadata that points at those objects, so a volume set snapshot on its own is **not** a backup of your data — merges continually replace the objects the snapshot's metadata refers to. The volume sets do take a final snapshot when deleted, kept for 7 days, which protects against an accidental uninstall but not against data loss inside ClickHouse.
+The template ships no backup job. With `provider: local`, the server volume is the only copy of your data and the daily volume snapshots are its only backup, so also use `BACKUP` (below) to keep a copy elsewhere. With a bucket provider, table data lives in your bucket and the volume set holds only metadata and the object-storage disk metadata that points at those objects, so a volume set snapshot on its own is **not** a backup of your data — merges continually replace the objects the snapshot's metadata refers to. The daily volume set snapshots and the final snapshot taken on deletion protect against losing the volume or an accidental uninstall, but not against data loss inside ClickHouse.
 
 For a restorable copy, use ClickHouse's own `BACKUP` statement to write to a separate bucket or path, as documented in the upstream [backup and restore guide](https://clickhouse.com/docs/operations/backup):
 
@@ -541,7 +551,7 @@ curl -fsSLO https://raw.githubusercontent.com/controlplane-com/templates/main/sc
 python3 keep-gvc.py RELEASE_NAME            # shows what it will change
 python3 keep-gvc.py RELEASE_NAME --apply
 # write values-new.yaml from values-old.yaml (see below)
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/clickhouse --version 3.1.0 --gvc OLD_GVC_NAME -f values-new.yaml
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/clickhouse --version 3.2.0 --gvc OLD_GVC_NAME -f values-new.yaml
 ```
 
 - `OLD_GVC_NAME` is the GVC the 2.x release created (its `gvc.name`), not the GVC you ran the original install against.
@@ -631,6 +641,10 @@ Any removed key still present in your values is refused at render with a message
     Point your applications at the new endpoint, then uninstall the old release **against the GVC you originally installed it into** — not the GVC it created. That is where Helm tracks the release, and uninstalling from there removes the created GVC with it.
   </Step>
 </Steps>
+
+### Upgrading from 3.1.0 or Earlier
+
+Nothing to change in your values. The upgrade turns on daily volume snapshots (`volumeset.snapshots`), kept 7 days; earlier versions never scheduled any. Set `volumeset.snapshots.schedule: ""` to keep them off. The cloud identity also no longer attaches the `cpln-connector` AWS policy: only your own bucket-scoped policy is attached, and it is all the workload needs.
 
 ### Scaling and Availability
 
@@ -750,13 +764,13 @@ Any removed key still present in your values is refused at render with a message
 - **Create the credentials secret before installing.** A missing one wedges the deployment with no log output; `cpln workload get-deployments` is the one command that names it.
 - **The GVC must contain every location you list**, and may contain more. Undeclared GVC locations run nothing.
 - **Two locations is not supported.** Use one (single-node or single-shard) or three or more.
-- **`provider: local` puts the data on the server volume.** Size the volume for all of it. That volume is the only copy: there is no scheduled snapshot or backup. Use it for a single node.
+- **`provider: local` puts the data on the server volume.** Size the volume for all of it. That volume is the only copy: the daily volume snapshots are its only backup. Use it for a single node.
 - **The credentials secret has no `username` key** — ClickHouse authenticates as its built-in `default` user.
 - **Rotating the password requires a forced redeployment** of the server workload to take effect.
 - **Switch storage providers (including to or from `local`) with a fresh install, not an upgrade.**
 - **Renaming `clusterName` orphans existing `Distributed` tables** (`Code: 701`). Recreate them after a rename.
 - **A `helm upgrade` restarts every replica in every location at once.** Plan it as a query interruption.
-- **Uninstalling deletes the volume sets** (a final snapshot is kept for 7 days) but leaves your bucket and your secrets in place.
+- **Uninstalling deletes the volume sets** (a final snapshot is kept) but leaves your bucket and your secrets in place.
 
 ## External References
 

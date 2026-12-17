@@ -93,7 +93,7 @@ A default install needs only the names of the two secrets:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set secrets.name=DIRECTUS_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_SECRET_NAME
 ```
@@ -229,6 +229,8 @@ internalAccess:
 postgres:
   enabled: true
   image: postgres:19     # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-directus-db-credentials
   resources:
@@ -398,16 +400,49 @@ Directus runs in one location only. To change it, set `location` to another loca
 
 **Highly available database (`postgresHA.enabled: true`).** A plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with; new HA releases start on PostgreSQL 18. Moving an existing cluster to 18 is a copy into a new release: see [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template.
 
-**Single-instance database (`postgres.enabled: true`, the default).** New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Directus waits for its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+**Single-instance database (`postgres.enabled: true`, the default).** New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. An image change alone never converts data: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Directus waits for its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18.** Run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (Directus gets a new endpoint; writes pause during the copy):
@@ -432,12 +467,20 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/directus
 
 5. Run `cpln workload force-redeployment NEW_RELEASE-directus --gvc GVC_NAME` so Directus reloads the copied schema, sign in to check your collections and files, point your front ends at the new endpoint (or move your custom domain), then uninstall the old release.
 
+### Upgrading from 2.x
+
+3.0.0 moves the bundled PostgreSQL to template version 4.1.0 → 4.2.0 (single instance) and 3.2.0 → 4.0.0 (highly available), and the bundled Redis from 3.9.2 to 4.0.0. Keep the same values file and secrets; Directus, its data and its endpoints are unchanged.
+
+- **Highly available database (`postgresHA`):** the members restart one after another, so writes pause briefly while the leader changes. Afterwards the members and etcd accept connections only from this release's own database workloads. Directus and anything else on the HAProxy endpoint (`RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local:5432`) are unaffected, but a client that connected to a member (`replica-N.RELEASE_NAME-postgres-ha…`) or to etcd directly stops working, so move it to the HAProxy endpoint first. Changes through Patroni's REST API on port 8008 now need user `patroni` and the `password` of your database credentials secret ([postgres-highly-available README](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/4.0.0/README.md)). A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+- **Single-instance backups** (`postgres.backup`): backup image 19.2.0 verifies each backup and records it with a manifest, and `postgres.backup.retention` can delete old ones ([Backup retention](#backup-retention)). Backups keep working with your current bucket permissions; to stop the backup job from deleting, follow [Upgrading to 4.2.0](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#upgrading-to-420-tighten-the-backup-credential) in the postgres template.
+- **Redis:** this chart keeps Redis off public access, so nothing that Redis 4.0.0 refuses applies.
+
 ## Important Notes
 
 - **Never change `secret` after installing.** It signs every session and token, so all of them stop working. Rotating any other secret needs `cpln workload force-redeployment RELEASE_NAME-directus --gvc GVC_NAME`.
 - **Local files are deleted on uninstall and are not snapshotted.** Use `storage.type: s3` for files that must outlive the release; switching `storage.type` later does not move existing files.
 - **Install into a GVC with one location** and set `location` to it; the bundled PostgreSQL and Redis start in every GVC location.
-- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place; the alternative is a copy into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **The first `helm upgrade` can briefly restart the single-instance PostgreSQL**, and Directus with it; use `postgresHA` when that matters.
 - **A replica restart empties the shared data cache** in Redis; Directus rebuilds it on demand.
 - **Changing the public URL** (`directus.publicUrl`) changes where a license key is activated; recheck Settings, License.

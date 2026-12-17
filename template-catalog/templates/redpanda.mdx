@@ -9,7 +9,7 @@ keywords: ['kafka alternative', 'event streaming', 'scram', 'pandaproxy', 'http 
 
 Redpanda is a Kafka-compatible streaming platform written in C++. It implements the Kafka wire protocol natively, so any Kafka client, SDK, or tool works without modification. This template deploys a stateful Redpanda broker cluster with SASL authentication, Schema Registry, an optional HTTP Proxy, and an optional web console.
 
-SASL credentials are not template values. Each user comes from a dictionary secret you create before installing, so the credentials never pass through Helm and never land in the release. The console ships **closed to the internet**, because the build shipped here has no login of its own.
+SASL credentials are not template values. Each user comes from a dictionary secret you create before installing, so the credentials never pass through Helm and never land in the release. The Admin API requires a superuser login from the first boot. The console ships **closed to the internet**, because the build shipped here has no login of its own; you can open it to specific IP ranges.
 
 <Note>
 This template does not create a GVC. It deploys into an existing GVC that you already have, and every resource it creates lands in that GVC.
@@ -84,7 +84,7 @@ Install the template into an existing GVC, naming the superuser credentials secr
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/redpanda \
-  --version 1.2.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set 'redpanda.auth.users[0].credentialsSecretName=SECRET_NAME'
 ```
 
@@ -165,14 +165,15 @@ To encrypt the volumes with your own AWS KMS key, uncomment `customEncryption` a
 
 ### Firewall
 
-The broker workload is reachable from the GVC only; external inbound and outbound are off unless you uncomment them. `inboundAllowWorkload` narrows internal access to specific workloads, and it is the control that limits who can reach the unauthenticated Admin API (see [Admin API Access](#admin-api-access)).
+The broker workload is reachable from the GVC only; external inbound and outbound are off unless you uncomment them. `external_inboundAllowCIDR` is for external Kafka access only (see [External Kafka Access](#external-kafka-access)); without it, a `/0` range is refused. `inboundAllowWorkload` narrows internal access to specific workloads (see [Admin API Access](#admin-api-access)).
 
 ```yaml
 redpanda:
   # To disable all traffic, comment out the corresponding rule. Docs: https://docs.controlplane.com/concepts/security#firewall
   firewall:
-    internal_inboundAllowType: "same-gvc" # Options: same-org / same-gvc
-    # external_inboundAllowCIDR: 0.0.0.0/0
+    internal_inboundAllowType: "same-gvc" # Options: same-org / same-gvc / workload-list / none
+    # Only for external Kafka access (listeners.kafka.external): your clients' ranges. /0 is refused without it.
+    # external_inboundAllowCIDR: "203.0.113.10/32"
     # inboundAllowWorkload:
     #   - //gvc/my-gvc/workload/my-app
     # external_outboundAllowCIDR: "0.0.0.0/0"
@@ -194,6 +195,7 @@ redpanda:
 
     adminApi:
       port: 9644
+      # Requires HTTP basic auth as a superuser (the first SASL user); health and metrics stay open.
 
     schemaRegistry:
       port: 8081
@@ -206,7 +208,7 @@ redpanda:
 | Listener | Port | Authentication |
 |---|---|---|
 | Kafka | `9092` | SASL (`SCRAM-SHA-256` by default) |
-| Admin API | `9644` | **None** — see [Admin API Access](#admin-api-access) |
+| Admin API | `9644` | HTTP basic as a superuser (the first SASL user) — see [Admin API Access](#admin-api-access) |
 | Schema Registry | `8081` | HTTP basic, using the same SASL credentials |
 | HTTP Proxy | `8082` | HTTP basic, same credentials (disabled by default) |
 
@@ -240,17 +242,11 @@ SASL users are created on the first boot of broker 0 and then live in the cluste
 
 ### ACLs
 
-```yaml
-redpanda:
-  acl:
-    allowEveryoneIfNoAclFound: false
-```
-
-With `allowEveryoneIfNoAclFound: false` (the default), a client with no matching ACL is denied: a non-superuser with no ACLs can authenticate but sees no topics and cannot create one.
+A client with no matching ACL is denied: a non-superuser with no ACLs can authenticate but sees no topics and cannot create one. Grant access with `rpk security acl create` (see [Troubleshooting](#troubleshooting)).
 
 ### Cluster Identity and Extra Broker Configuration
 
-`cluster_id` is generated on first boot when left empty; set it explicitly to preserve the cluster identity across reinstalls. Any key under `extra_configurations` is written into the broker configuration at startup.
+`cluster_id` is generated on first boot when left empty; set it explicitly to preserve the cluster identity across reinstalls. Every key under `extra_configurations`, and the cluster's superusers, are applied as cluster properties on every start of broker 0, so a change takes effect on upgrade and a value changed by hand with `rpk cluster config set` is reset. Add any superuser you created outside this chart to `auth.superusers`, or it loses superuser rights.
 
 ```yaml
 redpanda:
@@ -258,16 +254,16 @@ redpanda:
     # Leave empty to auto-generate on first boot. Set explicitly to preserve identity across reinstalls.
     cluster_id: ""
 
+  # Cluster properties, re-applied on every start of broker 0 (a value changed with rpk is reset).
   extra_configurations: {}
     # auto_create_topics_enabled: false
-    # log_retention_ms: 604800000
-    # log_segment_size: 134217728
-    # log_retention_bytes: -1
+    # log_retention_ms: '604800000'
+    # log_segment_size: '134217728'
 ```
 
 ### Console
 
-The console workload is on by default and closed to the internet. `domain` publishes it on a custom domain over TLS and also requires `external_inboundAllowCIDR` to be set. Read [Redpanda Console](#redpanda-console) before opening either.
+The console workload is on by default and closed to the internet. `external_inboundAllowCIDR` lists the ranges that may open it; `domain` publishes it on a custom domain over TLS and also requires that list. Read [Redpanda Console](#redpanda-console) before opening either.
 
 ```yaml
 redpanda_console:
@@ -285,11 +281,12 @@ redpanda_console:
   # Enterprise features, so in this build every visitor shares the console's own
   # SASL superuser session. External inbound is therefore CLOSED by default; reach
   # the UI with `cpln port-forward <console-workload> 8080:8080 --gvc <gvc>`.
-  # Uncommenting external_inboundAllowCIDR publishes an unauthenticated Kafka admin
-  # UI to the whole internet. Docs: https://docs.controlplane.com/concepts/security#firewall
+  # external_inboundAllowCIDR publishes that UI to the listed ranges only: each must be a
+  # specific range (no /0, IPv4 /8 or narrower, IPv6 /32 or narrower), or the install is refused.
+  # Docs: https://docs.controlplane.com/concepts/security#firewall
   firewall:
     # internal_inboundAllowType: "same-gvc"
-    # external_inboundAllowCIDR: "0.0.0.0/0"
+    # external_inboundAllowCIDR: "203.0.113.10/32"
     external_outboundAllowCIDR: "0.0.0.0/0"
 ```
 
@@ -300,10 +297,10 @@ Redpanda is reachable from any workload in the same GVC:
 | What | Address | Credentials |
 |---|---|---|
 | Kafka API | `RELEASE_NAME-cluster.GVC_NAME.cpln.local:9092` | SASL — `cpln secret reveal SECRET_NAME -o yaml` |
-| Admin API | `RELEASE_NAME-cluster.GVC_NAME.cpln.local:9644` | **None** — unauthenticated for reads *and* writes |
+| Admin API | `RELEASE_NAME-cluster.GVC_NAME.cpln.local:9644` | HTTP basic as a superuser (the first SASL user); `/v1/cluster/health_overview`, `/v1/status/ready` and `/public_metrics` stay open |
 | Schema Registry | `RELEASE_NAME-cluster.GVC_NAME.cpln.local:8081` | HTTP basic, same SASL credentials |
 | HTTP Proxy (if enabled) | `RELEASE_NAME-cluster.GVC_NAME.cpln.local:8082` | HTTP basic, same SASL credentials |
-| Console (if enabled) | `cpln port-forward` — see [Redpanda Console](#redpanda-console) | None — the console has no login |
+| Console (if enabled) | `cpln port-forward` — see [Redpanda Console](#redpanda-console) | None — the console has no login; reachable only from `redpanda_console.firewall.external_inboundAllowCIDR` |
 | Public Kafka endpoint (if configured) | `RELEASE_NAME-cluster-0-LOCATION.your-domain.com:9094` per broker — see [External Kafka Access](#external-kafka-access) | SASL over TLS |
 
 A specific broker replica is addressable directly:
@@ -313,12 +310,12 @@ RELEASE_NAME-cluster-0.RELEASE_NAME-cluster.GVC_NAME.cpln.local:9092
 RELEASE_NAME-cluster-1.RELEASE_NAME-cluster.GVC_NAME.cpln.local:9092
 ```
 
-Verify the cluster is healthy from inside a broker. `rpk cluster health` uses the Admin API, so it needs no password:
+Verify the cluster is healthy from inside a broker. `rpk` sends `-X user` and `-X pass` to the Admin API as HTTP basic auth, so use the superuser's credentials:
 
 ```bash
 cpln workload exec RELEASE_NAME-cluster --gvc GVC_NAME \
   --replica RELEASE_NAME-cluster-0 --container redpanda \
-  -- rpk cluster health -X admin.hosts=localhost:9644
+  -- rpk cluster health -X admin.hosts=localhost:9644 -X user=admin -X pass='YOUR-STRONG-PASSWORD'
 ```
 
 Connect with `rpk` from a workload in the same GVC, using the username and password from your credentials secret:
@@ -359,15 +356,23 @@ cpln port-forward RELEASE_NAME-console 8080:8080 --gvc GVC_NAME
 # then open http://localhost:8080
 ```
 
+To open the console to addresses you control, list them in `redpanda_console.firewall.external_inboundAllowCIDR` (comma-separated, such as your office or VPN egress `/32`):
+
+```yaml
+redpanda_console:
+  firewall:
+    external_inboundAllowCIDR: "203.0.113.10/32"
+```
+
 <Warning>
-Uncommenting `redpanda_console.firewall.external_inboundAllowCIDR` publishes an unauthenticated Kafka admin UI. Do it only behind your own authenticating proxy, or narrowed to a CIDR range you control — never `0.0.0.0/0`. Setting `redpanda_console.domain` also requires external inbound to be open. Allow a few minutes for a firewall change to take effect.
+Because the console has no login, that list is its only protection: anyone inside a listed range acts as the cluster superuser. A `/0` range, an IPv4 range broader than `/8`, an IPv6 range broader than `/32` or an entry without a prefix length is refused at install. Setting `redpanda_console.domain` also needs the list. Allow a few minutes for a firewall change to take effect.
 </Warning>
 
 ### Admin API Access
 
-The broker Admin API on port `9644` requires no credentials — **for writes as well as reads** — and under the default `same-gvc` firewall it is reachable by every workload in the GVC. A workload holding no credentials at all can create or delete SASL users, read the cluster topology, and list the SASL usernames through it.
+The broker Admin API on port `9644` requires an HTTP basic login as a superuser, from the first boot. Anonymous requests are refused with `403`, and a wrong password with `401`. Only `/v1/cluster/health_overview`, `/v1/status/ready` and `/public_metrics` stay open. The superuser is the first entry in `redpanda.auth.users`; the console, the Schema Registry client and the brokers' own hooks log in as it.
 
-It is not publicly reachable: external inbound on the broker workload is closed, so the exposure is bounded by the GVC. But **treat GVC membership as equivalent to cluster admin** until you narrow it with `redpanda.firewall.inboundAllowWorkload`, listing exactly the workloads that need broker access. The brokers' own health checks and the console depend on this listener, so it cannot simply be closed.
+Anything of yours that calls the Admin API from another workload (`rpk` with `-X admin.hosts`, scripts, operators) must send those credentials, for example `-X user=admin -X pass='YOUR-STRONG-PASSWORD'` or an `Authorization: Basic` header. The Admin API is not publicly reachable: external inbound on the broker workload is closed. To limit which workloads can reach it at all, set `redpanda.firewall.inboundAllowWorkload` to exactly the workloads that need broker access.
 
 ### External Kafka Access
 
@@ -443,7 +448,7 @@ Snapshots live in the platform storage layer alongside the volume, not off-site,
 
 ### Restoring a Backup
 
-**The restore path has not been verified for this template.** The platform can [restore a volume to one of its snapshots](/reference/volumeset#restorevolume) — the replica using that volume restarts and comes back on a fresh volume carrying the snapshot's data — but that restores **one broker's volume**, not the cluster. In a 3- or 5-broker cluster the other brokers keep their current data, so a single-volume restore is not a cluster-level point-in-time recovery, and how a restored broker reconciles with its peers has not been tested here.
+**This template has no cluster-level restore.** The platform can [restore a volume to one of its snapshots](/reference/volumeset#restorevolume) — the replica using that volume restarts and comes back on a fresh volume carrying the snapshot's data — but that restores **one broker's volume**, not the cluster. In a 3- or 5-broker cluster the other brokers keep their current data, so a single-volume restore is not a cluster-level point-in-time recovery.
 
 Treat the snapshots as protection against losing a volume, not as a tested recovery procedure. If you need to rely on them, rehearse the restore on a disposable cluster first and verify the topics and offsets you expect are present before trusting it in production.
 
@@ -499,6 +504,15 @@ Template version 1.2.0 renames the resource limits in both blocks so it is no lo
 | `redpanda_console.memory` | `redpanda_console.maxMemory` |
 
 `minCpu` and `minMemory` are unchanged in both blocks.
+
+### Upgrading from 1.x
+
+`cpln helm upgrade` does not reuse earlier values: pass your values file on every upgrade. The checks below run against the values you pass, and a refused upgrade leaves the running release untouched.
+
+- **The Admin API now requires a login.** Every request to port `9644` needs HTTP basic auth as a superuser, except the health, readiness and `/public_metrics` endpoints. Broker 0 turns the login on as it restarts during the upgrade; there is no data migration. Your own tools that call the Admin API from other workloads must add superuser credentials (see [Admin API Access](#admin-api-access)), or they get `403`.
+- **Public firewall ranges are checked.** An upgrade is refused when your values list `0.0.0.0/0`, `::/0` or a too-broad range in `redpanda_console.firewall.external_inboundAllowCIDR`, or a `/0` range in `redpanda.firewall.external_inboundAllowCIDR` without external Kafka access. Replace them with specific ranges, or remove them and use `cpln port-forward` for the console.
+- **Cluster properties follow your values.** Broker 0 now re-applies `auth.superusers` and `extra_configurations` on every start, which also resets values changed with `rpk`. Before upgrading, add any superuser you granted with `rpk cluster config set superusers` to `auth.superusers`, or it loses superuser rights.
+- **`redpanda.acl.allowEveryoneIfNoAclFound` was removed.** `false` is still accepted; `true` is refused, because the setting never existed in Redpanda and a user without a matching ACL has always been denied.
 
 ### Scaling and Availability
 
@@ -562,7 +576,7 @@ Template version 1.2.0 renames the resource limits in both blocks so it is no lo
   <Accordion title="A non-superuser authenticates but sees no topics">
     **Symptom:** a client using an additional user's credentials connects, but `rpk topic list` returns nothing and produce or consume fails with an authorization error.
 
-    **Cause:** `redpanda.acl.allowEveryoneIfNoAclFound` is `false`, so a user with no ACLs is denied everything.
+    **Cause:** a user with no matching ACL is denied everything.
 
     **Fix:** grant the user ACLs as the superuser, for example from inside a broker:
 
@@ -581,8 +595,10 @@ Template version 1.2.0 renames the resource limits in both blocks so it is no lo
 
 - **Never turn `redpanda.multiZone` off once it has been on.** Each replica's volume stays in the zone it was created in, so with multi-zone off a replica whose volume is in another zone cannot be scheduled and the rollout stops at it. Turning it on later is safe. `cpln helm upgrade` does not reuse earlier values, so keep the setting in your values file on every upgrade. To recover, upgrade again with it on, then force a redeployment of the affected workload.
 - Every credentials secret named in `redpanda.auth.users` must exist **before** you install; without one the deployment wedges with no log output — see [Prerequisites](#prerequisites).
-- **Anyone who can reach the console acts as the cluster superuser** — there is no login. Keep external inbound closed unless the console sits behind your own authenticating proxy.
-- **The broker Admin API on `9644` is unauthenticated for reads and writes** and open to the whole GVC by default — narrow it with `redpanda.firewall.inboundAllowWorkload`.
+- **Anyone who can reach the console acts as the cluster superuser** — there is no login. List only trusted ranges in `redpanda_console.firewall.external_inboundAllowCIDR`, or leave it unset and use `cpln port-forward`.
+- **The Admin API on `9644` needs a superuser login** — send the first SASL user's credentials from any tool of yours that calls it.
+- **Choose SASL credentials without `:` for the first user.** With a `:` in its username or password, a new cluster turns the Admin API login on shortly after it forms rather than from its first start.
+- **Cluster properties are reset on every broker-0 start** — set them in `extra_configurations` and `auth.superusers`, not with `rpk cluster config set`.
 - Editing a credentials secret does not change a SASL user's password; rotate with `rpk security user update`, update the secret, then force a redeployment — see [Rotating SASL Credentials](#rotating-sasl-credentials).
 - `redpanda.replicas` must be `1`, `3` or `5`; changing it changes cluster membership.
 - Brokers may restart together during an upgrade — configure producers and consumers to retry.

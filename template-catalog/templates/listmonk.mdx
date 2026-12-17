@@ -95,7 +95,7 @@ Install into an existing GVC, naming the admin and database credentials secrets 
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
 ```
@@ -194,6 +194,8 @@ The default backing store. Exactly one of `postgres` or `postgresHA` must be ena
 postgres:
   enabled: true
   image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     # REQUIRED PREREQUISITE SECRET (single-instance mode) — CREATE IT BEFORE YOU
     # INSTALL. If it does not exist the deployment WEDGES silently and looks like
@@ -213,7 +215,7 @@ postgres:
   # postgres template's native backup. See README "Storage setup".
   backup:
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.2.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
     schedule: "0 2 * * *" # daily at 2am UTC
     resources:
       cpu: 100m
@@ -355,7 +357,7 @@ Database backups are off by default. When enabled, a scheduled backup job runs i
         If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your AWS account. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an IAM policy granting the required S3 actions on the bucket, and set `backup.aws.policyName` to its name. The backup identity carries only this policy, so it needs every action listed:
+        Create an IAM policy granting the required S3 actions on the bucket, and set `backup.aws.policyName` to its name. The backup identity carries only this policy, so it needs every action listed (in single-instance mode the backup job uses only `s3:PutObject`, `s3:GetObject` and `s3:AbortMultipartUpload`, and the policy can be narrowed to those, as in the [postgres README](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#aws-s3)):
 
         ```json
         {
@@ -390,7 +392,7 @@ Database backups are off by default. When enabled, a scheduled backup job runs i
         Create a GCS bucket. Set `backup.gcp.bucket` to its name.
       </Step>
       <Step title="Set up a Cloud Account">
-        If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your GCP project and grant its service account the **Storage Admin** role (`roles/storage.admin`), so Control Plane can bind the workload identity to the bucket. Set `backup.gcp.cloudAccountName` to its name. The template binds the identity to `roles/storage.objectAdmin` on exactly that bucket.
+        If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your GCP project and grant its service account the **Storage Admin** role (`roles/storage.admin`), so Control Plane can bind the workload identity to the bucket. Set `backup.gcp.cloudAccountName` to its name. The template binds the identity on exactly that bucket: `roles/storage.objectAdmin` for `postgresHA`, `roles/storage.objectCreator` and `roles/storage.objectViewer` for `postgres`.
       </Step>
     </Steps>
   </Tab>
@@ -542,16 +544,49 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 **Highly available database (`postgresHA.enabled: true`):** a plain upgrade works, and the cluster stays on PostgreSQL 17, the major it was created with; new HA releases start on PostgreSQL 18. Moving an existing cluster to 18 is a copy into a new release: see [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the postgres-highly-available template. With AWS backups, first update the bucket's IAM policy to the action list under [Backing Up](#backing-up): the HA backup identity no longer carries `aws::ReadOnlyAccess`, so with the old policy the backups fail.
 
-**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, listmonk cannot reach its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+**Single-instance database (`postgres.enabled: true`, the default):** new installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. An image change alone never converts data: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, listmonk cannot reach its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (listmonk gets a new endpoint; sending and subscriptions pause during the copy):
@@ -592,6 +627,12 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/listmonk
 
 5. Run `cpln workload force-redeployment NEW_RELEASE-listmonk --gvc GVC_NAME` so listmonk reloads its settings, and log in with your existing users (the copied database brings them). The copied settings still hold the old release's root URL, so subscriber and email links point at the old endpoint: set **Admin → Settings → General → Root URL** to the new endpoint, or move your custom domain to the new release. Check your lists, campaigns and media, then uninstall the old release.
 
+### Upgrading from 2.x
+
+**Highly available database (`postgresHA.enabled: true`)** moves to `postgres-highly-available` 4.0.0, in place: same data, credentials and endpoint, and the members restart one after another, so writes pause briefly while the leader changes. The members and etcd then accept connections only from the release's own database workloads, so anything else that connected to a member (`replica-N.RELEASE_NAME-postgres-ha…:5432`) or to etcd directly stops working: point it at `RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local:5432` before you upgrade. listmonk already connects through HAProxy. Changes through Patroni's REST API on port 8008 (switchover, restart, reinitialize, configuration) now need user `patroni` and the credentials secret's `password`; inside a member, `patronictl -c /tmp/patroni_config.yml` supplies them, as in [Rotating the database password in HA mode](#rotating-the-database-password). `postgresHA.internal_access` now governs only HAProxy, and `postgresHA.etcd.internal_access` is set by the chart. A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+
+**Single-instance database (the default)** moves to `postgres` 4.2.0 with nothing to do. With backups on, the job now writes verified backups (image `postgres-backup:19.2.0`) and needs less access: to make sure it can no longer delete your backups, replace its credential as in [Upgrading to 4.2.0](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#upgrading-to-420-tighten-the-backup-credential) in the postgres README.
+
 ### Rotating the Database Password
 
 A running workload keeps the credential values it started with, and PostgreSQL reads the secret only when its data is first initialized, so editing the secret alone does not change the database password. Change one key and keep the others with export, edit, apply:
@@ -609,27 +650,28 @@ cpln secret reveal SECRET_NAME -o yaml
 cpln workload force-redeployment RELEASE_NAME-listmonk --gvc GVC_NAME
 ```
 
-**HA mode** needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
+**HA mode** needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member, and `pctl` runs `patronictl` there, which reads the REST API credentials from the member's own configuration (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
 
 ```bash
 pgx() { cpln workload exec RELEASE_NAME-postgres-ha --gvc GVC_NAME --location LOCATION \
   --container patroni-postgres --replica "RELEASE_NAME-postgres-ha-$1" -- "${@:2}"; }
-# 1. Find the leader ("role": "leader"); the other two must be "streaming" on the same "timeline"
-pgx 0 curl -s localhost:8008/cluster
+pctl() { pgx "$1" patronictl -c /tmp/patroni_config.yml "${@:2}"; }
+# 1. Find the Leader; the other two must be "streaming" on the same TL (timeline)
+pctl 0 list
 # 2. If the leader is not RELEASE_NAME-postgres-ha-0, move it there (N = current leader), then repeat step 1
-pgx 0 curl -s -XPOST -d '{"leader":"RELEASE_NAME-postgres-ha-N","candidate":"RELEASE_NAME-postgres-ha-0"}' localhost:8008/switchover
+pctl 0 switchover --leader RELEASE_NAME-postgres-ha-N --candidate RELEASE_NAME-postgres-ha-0 --force
 # 3. Back to back: change BOTH roles on -0, put the same password in the secret (export, edit, apply above), restart the members
 pgx 0 psql -h 127.0.0.1 -d postgres -c "ALTER ROLE DB_USERNAME PASSWORD 'NEW_PASSWORD'; ALTER ROLE repl PASSWORD 'NEW_PASSWORD';"
 cpln workload force-redeployment RELEASE_NAME-postgres-ha --gvc GVC_NAME
 # 4. Once the members are back, confirm one leader and two "streaming" replicas on one timeline (repeat step 1)
 # 5. Optional: remove the install-time password Patroni keeps in its cluster config
-pgx 0 curl -s -XPATCH -d '{"postgresql":{"authentication":null}}' localhost:8008/config
+pctl 0 edit-config --force -s postgresql.authentication=null
 ```
 
 Then force-redeploy `RELEASE_NAME-listmonk`, which keeps the old password until it restarts. The app cannot open new database connections from the `ALTER ROLE` until its own redeploy finishes, so rotate in a quiet window. If a member stays `starting`, or `running` without `streaming`, re-copy it from the leader. This copies the whole database, so it costs network traffic in proportion to its size:
 
 ```bash
-pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
+pctl N reinit RELEASE_NAME RELEASE_NAME-postgres-ha-N --force
 ```
 
 ### Scaling and Availability
@@ -711,7 +753,7 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 - **No mail is delivered until SMTP is configured** in **Settings → SMTP**. Starting a campaign before that is not an error — it finishes with nothing sent.
 - **Keep `publicAccess` enabled for subscriber-facing pages to work,** and keep the Root URL equal to the address subscribers use — see [Root URL](#root-url).
 - **Use `/health` for external health checks**, not `/api/health`, which requires an authenticated session.
-- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release with the single-instance database needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place; the alternative is a copy into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Upgrading from 1.6.1 or earlier turns on daily uploads-volume snapshots.** Set `volumeset.snapshots.schedule: ""` to keep them off.
 - **Data lives on the volume sets and survives redeploys and upgrades; `cpln helm uninstall` deletes them** — all lists, subscribers, campaigns, and media go with the release. Enable [backups](#backing-up) for production data.
 

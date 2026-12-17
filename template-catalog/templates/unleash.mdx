@@ -94,7 +94,7 @@ Once the admin and database credentials secrets exist, install the template into
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set admin.secretName=ADMIN_SECRET_NAME \
   --set postgresHA.config.credentialsSecretName=my-unleash-db-credentials
 ```
@@ -206,6 +206,8 @@ postgresHA:
 postgres:
   enabled: true
   image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18, its data's major (Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-unleash-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   volumeset:
@@ -313,7 +315,7 @@ postgresHA:
 postgres:
   backup: # optional database backups (Postgres 17+) — see README storage setup
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.2.0 # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *"
     resources:
       cpu: 100m
@@ -567,16 +569,49 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new Unleash release (same prerequisite secrets) in place of the second database release, and both Unleash workloads stopped during the copy.
 
-**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `cpln workload get-deployments RELEASE_NAME-postgres --gvc GVC_NAME` then stays not ready, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
+**Single-instance mode** (`postgres.enabled: true`) now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and an image change alone never converts it: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `cpln workload get-deployments RELEASE_NAME-postgres --gvc GVC_NAME` then stays not ready, and the logs repeat `[pg-guard] REFUSING TO START` every 30 seconds:
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18:** upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side** (Unleash gets a new endpoint and is down during the copy). Unleash keeps every flag, user, API token and session in its one database, so the copy carries all of it:
@@ -597,6 +632,18 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/unleash 
 4. Start the new Unleash (`cpln workload start NEW_RELEASE-unleash --gvc GVC_NAME`) and sign in with the old admin login; your flags, projects and users are there, and existing SDK tokens keep working. The first-boot admin and token seeding is skipped, because the copied database already has them.
 5. Point SDKs and users at the new endpoint (the in-GVC address is now `NEW_RELEASE-unleash.GVC_NAME.cpln.local:4242`), then uninstall the old release (this deletes its database volume).
 
+### Upgrading from 2.x
+
+3.0.0 moves the HA database to `postgres-highly-available` 4.0.0 and the single-instance database to `postgres` 4.2.0. No new secret or value is needed, and the data, credentials and connection endpoints are unchanged.
+
+**HA mode (the default):**
+
+- **The members and etcd accept connections only from the database's own workloads** (the members, HAProxy and, when on, the logical backup). Unleash already connects through HAProxy and is unaffected. Anything else that connected to a member directly (`replica-N.RELEASE_NAME-postgres-ha…:5432`, for example to read from a replica) or to etcd stops working: point it at `RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local:5432` before you upgrade. A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+- **Patroni's REST API on port 8008 needs basic auth for every change** (user `patroni`, the `password` key of the database credentials secret): switchover, restart, reinitialize and configuration changes. Reads such as `/cluster` stay open. Use `patronictl`, as in [Rotating the database password in HA mode](#rotating-the-database-password-in-ha-mode).
+- **The members restart one after another**, so writes pause briefly while the leader changes.
+
+**Single-instance mode:** each backup now uploads a manifest and is checked after upload (the default backup image moves to `postgres-backup:19.2.0`; keep 19.2.0 or later if you set `postgres.backup.image`). An optional cleanup job, `postgres.backup.retention` (S3 and MinIO), deletes old verified backups with its own credential. The backup job no longer needs permission to delete: to narrow its credential, follow [Upgrading to 4.2.0](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#upgrading-to-420-tighten-the-backup-credential) in the `postgres` README. Backups keep working with the credential you have.
+
 ### Rotating the Database Password
 
 PostgreSQL reads the database credentials secret only when its data is first initialized, and a running workload keeps the values it started with. In single-instance mode, change the password in the database first (`ALTER ROLE DB_USERNAME PASSWORD 'NEW_PASSWORD';`), then update the secret with `cpln secret edit SECRET_NAME` and force a redeployment of the Unleash workload:
@@ -607,28 +654,29 @@ cpln workload force-redeployment RELEASE_NAME-unleash --gvc GVC_NAME
 
 #### Rotating the Database Password in HA Mode
 
-The HA database (`postgresHA`) needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
+The HA database (`postgresHA`) needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member, and `pctl` runs `patronictl` there, which reads the REST API credentials from the member's own configuration (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
 
 ```bash
 pgx() { cpln workload exec RELEASE_NAME-postgres-ha --gvc GVC_NAME --location LOCATION \
   --container patroni-postgres --replica "RELEASE_NAME-postgres-ha-$1" -- "${@:2}"; }
-# 1. Find the leader ("role": "leader"); the other two must be "streaming" on the same "timeline"
-pgx 0 curl -s localhost:8008/cluster
+pctl() { pgx "$1" patronictl -c /tmp/patroni_config.yml "${@:2}"; }
+# 1. Find the Leader; the other two must be "streaming" on the same TL (timeline)
+pctl 0 list
 # 2. If the leader is not RELEASE_NAME-postgres-ha-0, move it there (N = current leader), then repeat step 1
-pgx 0 curl -s -XPOST -d '{"leader":"RELEASE_NAME-postgres-ha-N","candidate":"RELEASE_NAME-postgres-ha-0"}' localhost:8008/switchover
+pctl 0 switchover --leader RELEASE_NAME-postgres-ha-N --candidate RELEASE_NAME-postgres-ha-0 --force
 # 3-5. Back to back: change BOTH roles on -0, put the same password in the secret, restart the members
 pgx 0 psql -h 127.0.0.1 -d postgres -c "ALTER ROLE DB_USERNAME PASSWORD 'NEW_PASSWORD'; ALTER ROLE repl PASSWORD 'NEW_PASSWORD';"
 cpln secret edit SECRET_NAME
 cpln workload force-redeployment RELEASE_NAME-postgres-ha --gvc GVC_NAME
 # 6. Once the members have restarted, confirm one leader and two "streaming" replicas on one timeline (repeat step 1)
 # 7. Optional: remove the install-time password Patroni keeps in its cluster config
-pgx 0 curl -s -XPATCH -d '{"postgresql":{"authentication":null}}' localhost:8008/config
+pctl 0 edit-config --force -s postgresql.authentication=null
 ```
 
 Then force-redeploy `RELEASE_NAME-unleash`, which keeps the old password until it restarts. The database drops connections briefly at each switchover, and the app cannot open new connections from the `ALTER ROLE` until its own redeploy finishes, so rotate in a quiet window. If a member stays `starting`, or `running` without `streaming` for several minutes, re-copy it from the leader. This copies the whole database, so it costs network traffic in proportion to its size:
 
 ```bash
-pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
+pctl N reinit RELEASE_NAME RELEASE_NAME-postgres-ha-N --force
 ```
 
 ### Scaling and Availability
@@ -699,7 +747,7 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 
 ## Important Notes
 
-- **2.0.0 moves new databases to PostgreSQL 18 (HA, the default) and 19 (single-instance).** An existing HA cluster keeps PostgreSQL 17 with no action. A single-instance release from 1.x keeps PostgreSQL 18 only with `postgres.image: postgres:18` in its values; without it the database refuses to start and leaves the data untouched. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **2.0.0 moves new databases to PostgreSQL 18 (HA, the default) and 19 (single-instance).** An existing HA cluster keeps PostgreSQL 17 with no action. A single-instance release from 1.x keeps PostgreSQL 18 only with `postgres.image: postgres:18` in its values; without it the database refuses to start and leaves the data untouched. Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Create the admin secret and the database credentials secret before installing.** A missing prerequisite secret does not fail the install — the workload waits on it with zero log lines.
 - **Rotating the database password needs a forced redeployment** — a running workload keeps the values it started with, and the database keeps its password until you change it there; in HA mode a leader switchover comes first. See [Rotating the Database Password](#rotating-the-database-password).
 - **The admin secret and the API-token seed apply on first boot only.** Change the password and manage tokens in the admin UI; editing the secrets later changes nothing, and an upgrade never resets your password.

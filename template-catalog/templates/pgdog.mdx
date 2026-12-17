@@ -1,7 +1,7 @@
 ---
 title: PgDog
 icon: /template-catalog/templates/icons/pgdog.png
-description: Deploy PgDog on Control Plane, a PostgreSQL connection pooler, load balancer and read/write-splitting proxy. One stateless proxy in an existing GVC, in front of a PostgreSQL backend you already run. Requires a credentials secret per pooled user and an admin password secret.
+description: Deploy PgDog on Control Plane, a PostgreSQL connection pooler, load balancer and read/write-splitting proxy, in an existing GVC in front of a PostgreSQL backend you run. Needs a credentials secret per pooled user and an admin password secret; public access also needs a TLS secret.
 keywords: ['pgdog', 'postgresql proxy', 'postgres connection pooler', 'pgbouncer alternative', 'pgpool alternative', 'read write splitting', 'postgres load balancer', 'postgres sharding proxy', 'rust postgres proxy', 'scram authentication', 'connection pooling']
 ---
 
@@ -23,7 +23,7 @@ This template deploys the proxy only — it does not run PostgreSQL. Point it at
 | Secret | `RELEASE_NAME-pgdog-config` | Opaque secret holding the credential-free part of `pgdog.toml`: pool settings and the `databases` backends | — |
 | Secret | `RELEASE_NAME-pgdog-startup` | Opaque secret holding the startup script that builds the final config files from your secrets, then starts PgDog | — |
 | Identity | `RELEASE_NAME-pgdog-identity` | Identity bound to the workload | — |
-| Policy | `RELEASE_NAME-pgdog-policy` | Grants the identity `reveal` on the two secrets above, the admin password secret and every pooled user's credentials secret | — |
+| Policy | `RELEASE_NAME-pgdog-policy` | Grants the identity `reveal` on the two secrets above, the admin password secret, every pooled user's credentials secret and, with public access on, the TLS secret | — |
 
 **How credentials reach PgDog.** PgDog reads usernames and passwords only from its config files on disk, and a secret reference cannot be placed inside a file the chart writes. So the chart renders only the credential-free part of `pgdog.toml`; your secrets are injected into the container as environment variables, and the startup script writes the `[admin]` table and `users.toml` from them each time the container starts. The template creates no secret that contains a credential, and uninstalling never deletes yours.
 
@@ -85,7 +85,7 @@ Install with your backend, one pooled user and the admin secret. `databases` and
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgdog \
-  --version 1.1.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set 'databases[0].name=DATABASE' \
   --set 'databases[0].host=POSTGRES_WORKLOAD_NAME.GVC_NAME.cpln.local' \
   --set 'databases[0].port=5432' \
@@ -257,12 +257,12 @@ logging:
 
 ### Access
 
-Internal access controls which workloads may reach the proxy. Public access opens a TCP load balancer on port `6432` to the internet:
+Internal access controls which workloads may reach the proxy. Public access opens a TCP load balancer on port `6432` to the internet and requires a TLS secret (see [Public access](#public-access)):
 
 ```yaml
 publicAccess:
   enabled: false
-  # address: my-pgdog-domain.example.com  # name of an existing cpln domain resource
+  tlsSecretName: ""  # required when enabled; see Public access
 
 internalAccess:
   type: same-gvc             # options: none, same-gvc, same-org, workload-list
@@ -273,6 +273,38 @@ internalAccess:
 
 With `type: workload-list`, list each allowed caller in `workloads` as `//gvc/GVC_NAME/workload/WORKLOAD_NAME`. A change to either access setting can take several minutes to take effect; re-test with a real PostgreSQL client before concluding it did not apply.
 
+### Public access
+
+Public access opens a TCP load balancer on port `6432` with a canonical `*.cpln.app` hostname (read it from `status.canonicalEndpoint` in `cpln workload get RELEASE_NAME-pgdog --gvc GVC_NAME -o yaml`). It requires a TLS certificate: PgDog terminates TLS itself and refuses every client that does not use it.
+
+```yaml
+publicAccess:
+  enabled: true
+  tlsSecretName: my-pgdog-tls   # a Control Plane tls secret; required when enabled
+```
+
+Create the secret before enabling public access. For encryption without server verification, a self-signed certificate is enough:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout key.pem -out cert.pem -subj "/CN=pgdog"
+cpln secret create-tls --name my-pgdog-tls --cert cert.pem --key key.pem
+```
+
+- **Every client must use TLS once public access is on, including applications in the same GVC.** Use `sslmode=require` or stronger; `sslmode=disable` is refused with `only TLS connections are allowed`. libpq's default, `prefer`, switches to TLS without a change.
+- **A self-signed certificate encrypts but proves nothing about the server**, so clients can use only `require`. For `verify-ca` or `verify-full`, use a certificate from your own CA, give clients that CA as `sslrootcert`, and for `verify-full` issue it for the hostname clients connect to.
+- **Rotating the certificate needs a restart.** Replace the secret's contents by applying it whole (there is no `update-tls` command), then force a redeployment:
+
+  ```bash
+  jq -n --arg k "$(cat key.pem)" --arg c "$(cat cert.pem)" \
+    '{kind: "secret", name: "my-pgdog-tls", type: "tls", data: {key: $k, cert: $c}}' > tls.json
+  cpln apply -f tls.json
+  cpln secret reveal my-pgdog-tls -o yaml
+  cpln workload force-redeployment RELEASE_NAME-pgdog --gvc GVC_NAME
+  ```
+
+  The `reveal` confirms the new certificate is stored.
+
 ## Connecting
 
 Applications connect exactly as they would to PostgreSQL, on port `6432`. The username and password are those in the pooled user's credentials secret (`cpln secret reveal SECRET_NAME -o yaml`).
@@ -281,7 +313,7 @@ Applications connect exactly as they would to PostgreSQL, on port `6432`. The us
 |---|---|---|
 | In-GVC clients | `RELEASE_NAME-pgdog.GVC_NAME.cpln.local:6432` | Always use the fully qualified name; the bare `RELEASE_NAME-pgdog` does not resolve |
 | Connection string | `postgresql://USERNAME:PASSWORD@RELEASE_NAME-pgdog.GVC_NAME.cpln.local:6432/DATABASE` | `DATABASE` is a `databases[].name` |
-| Public endpoint | `status.canonicalEndpoint` from `cpln workload get RELEASE_NAME-pgdog --gvc GVC_NAME -o yaml`, port `6432` | Only when `publicAccess.enabled: true` |
+| Public endpoint | `status.canonicalEndpoint` from `cpln workload get RELEASE_NAME-pgdog --gvc GVC_NAME -o yaml`, port `6432` | Only when `publicAccess.enabled: true`; TLS required (`sslmode=require` or stronger) |
 | Admin database | Database `admin.database`, user `admin.user`, same host and port | Password is the payload of the admin password secret |
 
 To verify the proxy end to end from your machine — PgDog listening, your credentials accepted and a query answered by the backend — tunnel to it:
@@ -294,6 +326,12 @@ Then, from another terminal:
 
 ```bash
 psql "postgresql://USERNAME:PASSWORD@127.0.0.1:6432/DATABASE" -c 'select version()'
+```
+
+Over the public endpoint, with `CANONICAL_ENDPOINT` the hostname of `status.canonicalEndpoint` (without `https://`):
+
+```bash
+psql "host=CANONICAL_ENDPOINT port=6432 dbname=DATABASE user=USERNAME sslmode=require"
 ```
 
 A row with the backend's PostgreSQL version means the whole path works. Through the same tunnel, connect to the admin database as `admin.user` and run `SHOW POOLS` or `SHOW CLIENTS` to inspect the pools.
@@ -365,7 +403,7 @@ To upgrade an existing install:
 
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/pgdog \
-      --version 1.1.0 --gvc GVC_NAME \
+      --version 2.0.0 --gvc GVC_NAME \
       --set 'databases[0].name=DATABASE' \
       --set 'databases[0].host=POSTGRES_WORKLOAD_NAME.GVC_NAME.cpln.local' \
       --set 'databases[0].port=5432' \
@@ -376,6 +414,13 @@ To upgrade an existing install:
     ```
   </Step>
 </Steps>
+
+### Upgrading From 1.1.0
+
+Version 2.0.0 opens public access only with TLS. `cpln helm upgrade` has no `--reuse-values`, so always pass your release's values with `-f`; an upgrade without them falls back to the chart defaults, which turn public access off and point at the example secrets and database.
+
+- **Public access off:** nothing to change.
+- **Public access on:** the upgrade is refused before anything changes, and the running release keeps serving, until `publicAccess.tlsSecretName` is set. Create the `tls` secret ([Public access](#public-access)) and add `tlsSecretName` to your values. Before upgrading, make sure every client, internal ones included, uses `sslmode=prefer` (libpq's default), which works against both versions; after the upgrade, move them to `sslmode=require` or stronger. `sslmode=disable` is refused from then on.
 
 ### Scaling and Availability
 
@@ -435,6 +480,7 @@ To run more proxies, raise `replicas`. Each replica keeps its own pool, so the b
 - PgDog is a proxy only — the PostgreSQL backend, its roles and its databases must already exist.
 - Clients connect on port `6432`, not `5432`, using the fully qualified `RELEASE_NAME-pgdog.GVC_NAME.cpln.local`.
 - Each pooled user's credentials are also PgDog's backend login, so they must match a real PostgreSQL role.
+- With public access on, plaintext is refused for every client, internal ones included: use `sslmode=require` or stronger everywhere.
 - A changed secret takes effect only after `cpln workload force-redeployment`.
 - In `transaction` mode, session state (`SET` variables, temporary tables, advisory locks) is not kept between transactions; use `session` if your application depends on it.
 - On 1.0.0, treat the published default passwords as compromised and choose new ones when you upgrade.

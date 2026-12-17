@@ -1,7 +1,7 @@
 ---
 title: Redis Multi-Location
 icon: /template-catalog/templates/icons/redis.png
-description: One Redis or Valkey master-replica cluster stretched across two or more Control Plane locations, with one Sentinel per location for automatic failover. Deploys into an existing GVC whose locations you list in values. Optional passwords, public TCP access and S3 or GCS backups.
+description: One Redis or Valkey master-replica cluster across two or more locations, with one Sentinel per location for failover. Deploys into an existing GVC whose locations you list. Optional passwords, public TCP access (password required) and S3 or GCS backups.
 keywords: ['redis geo', 'multi-region cache', 'global cache', 'valkey cluster', 'redis alternative', 'cross-region redis', 'cache replication', 'redis sentinel', 'kv store geo', 'redis-cli', 'elasticache alternative', 'mymaster', 'sentinel quorum', 'replicasPerLocation']
 ---
 
@@ -39,7 +39,7 @@ With N locations you survive `floor((N-1)/2)` losses, so an even count buys noth
 | Policy | `RELEASE_NAME-redis-policy` | `reveal` on the Redis config secret and on the password secrets you name | — |
 | Policy | `RELEASE_NAME-sentinel-policy` | `reveal` on the Sentinel config secret and on the password secrets you name | — |
 | Policy | `RELEASE_NAME-redis-gvc-policy` | `view` on the one GVC this release is installed into, so each Redis instance can confirm at start that every declared location exists there | — |
-| Volume set | `RELEASE_NAME-redis-vs` | Redis data directory (`/data`), `ext4`, `redis.volumeset.initialCapacity` GiB per instance | — |
+| Volume set | `RELEASE_NAME-redis-vs` | Redis data directory (`/data`), `ext4`, `redis.volumeset.initialCapacity` GiB per instance, snapshotted daily by default | — |
 | Volume set | `RELEASE_NAME-sentinel-vs` | Sentinel state (`/etc/sentinel`), 10 GiB per instance, so the elected master survives a Sentinel restart | — |
 | Domain | the `redis.publicAccess.address` value | Public TCP entry point for Redis, one port per instance (`6380`, `6381`, ...) | `redis.publicAccess.enabled: true` |
 | Domain | the `sentinel.publicAccess.address` value | Public TCP entry point for Sentinel, one port per location (`26380`, `26381`, ...) | `sentinel.publicAccess.enabled: true` |
@@ -69,7 +69,7 @@ Passwords are **not** created by this template — they are secrets you create f
     printf '%s' "$(openssl rand -hex 32)" | cpln secret create-opaque --name SENTINEL_PASSWORD_SECRET_NAME --encoding plain -f -
     ```
 
-    Set `redis.passwordSecretName` and `sentinel.passwordSecretName` to the names you used. Leave either value empty to run that tier without a password. See [Authentication](#authentication).
+    Set `redis.passwordSecretName` and `sentinel.passwordSecretName` to the names you used. Leave either value empty to run that tier without a password, which is possible only while that tier has no public access. See [Authentication](#authentication).
 
     <Warning>
     If a named secret does not exist when the workload starts, the deployment wedges silently: `cpln logs` returns nothing and the workload never becomes ready. The missing secret is named only in `status.versions[].message`:
@@ -104,7 +104,7 @@ global:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/redis-multi-location \
-  --version 3.0.0 --gvc GVC_NAME -f values.yaml
+  --version 4.0.0 --gvc GVC_NAME -f values.yaml
 ```
 
 Pass the list from a file rather than with `--set`: `--set global.locations[0].name=aws-us-east-1` replaces the whole list with that single entry, and the install is refused with `redis-multi-location requires at least 2 entries in global.locations`.
@@ -193,7 +193,7 @@ redis:
   extraArgs: "" # e.g. "--maxmemory 200mb --maxmemory-policy allkeys-lru"
   passwordSecretName: "" # e.g. my-redis-password — OPTIONAL prerequisite secret, see Authentication
   publicAccess:
-    enabled: false
+    enabled: false # true requires redis.passwordSecretName; refused at render otherwise
     address: redis.my-domain.com # a domain you own; prove ownership before enabling
   volumeset:
     initialCapacity: 20 # GiB
@@ -202,9 +202,14 @@ redis:
       maxCapacity: 100 # GiB
       minFreePercentage: 10
       scalingFactor: 1.2
+    snapshots:
+      schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d    # how long each snapshot is kept
 ```
 
 Each Redis instance gets its own `redis.volumeset.initialCapacity` GiB volume at `/data`, with both AOF and RDB persistence on, so data survives restarts, redeployments and upgrades. `redis.extraArgs` is appended to the server command line and overrides the equivalent directive in the base configuration.
+
+Volume snapshots run on the `volumeset.snapshots` schedule of each tier (Redis above, Sentinel under [Sentinel](#sentinel)): a 5-field cron in UTC with a single fixed minute. The platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume sets (uninstall) takes a final snapshot of every volume whatever the schedule.
 
 ### Sentinel
 
@@ -217,8 +222,12 @@ sentinel:
   extraArgs: "" # e.g. "--sentinel down-after-milliseconds mymaster 5000"
   passwordSecretName: "" # e.g. my-redis-sentinel-password — OPTIONAL prerequisite secret, independent of the Redis one
   publicAccess:
-    enabled: false
+    enabled: false # true requires sentinel.passwordSecretName; refused at render otherwise
     address: redis-sentinel.my-domain.com # a domain you own
+  volumeset: # Sentinel's own state (its rewritten config), 10 GiB per location
+    snapshots:
+      schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d    # how long each snapshot is kept
 ```
 
 Exactly one Sentinel runs per location; the count is not configurable, and the quorum is a majority of them, computed from the number of locations. Sentinel monitors the master under the name `mymaster`, marks it down after 5 seconds without a response and promotes a replica once the quorum agrees. It keeps the elected master and its peer list on its own 10 GiB volume, so a Sentinel that restarts rejoins knowing which instance is the master rather than starting from its static configuration.
@@ -232,7 +241,7 @@ sentinel:
   passwordSecretName: "" # e.g. my-redis-sentinel-password
 ```
 
-Authentication is off by default. Each value names an opaque secret you create beforehand (see [Prerequisites](#prerequisites)) whose payload is the password; passwords are never Helm values, so they never land in the release.
+Authentication is off by default, except that public access requires a password on each tier you expose. Each value names an opaque secret you create beforehand (see [Prerequisites](#prerequisites)) whose payload is the password; passwords are never Helm values, so they never land in the release.
 
 - `redis.passwordSecretName` — applied as both `requirepass` and `masterauth` on every Redis instance, and used by Sentinel to authenticate to the master. Empty means no Redis password at all.
 - `sentinel.passwordSecretName` — applied as `requirepass` on every Sentinel. Independent of the Redis password; empty means Sentinel itself is unauthenticated.
@@ -265,22 +274,24 @@ Adding, changing or removing `redis.passwordSecretName` through a `helm upgrade`
 
 ```yaml
 redis:
+  passwordSecretName: my-redis-password            # opaque secret; must exist before install
   publicAccess:
-    enabled: false
+    enabled: true
     address: redis.my-domain.com # a domain you own; prove ownership before enabling
 sentinel:
+  passwordSecretName: my-redis-sentinel-password   # Sentinel's own password
   publicAccess:
-    enabled: false
+    enabled: true
     address: redis-sentinel.my-domain.com # a domain you own
 firewall:
-  externalInboundAllowCIDR: "" # comma-separated; defaults to 0.0.0.0/0 when publicAccess is on
+  externalInboundAllowCIDR: "203.0.113.0/24"       # your clients' addresses, comma-separated
 ```
 
-Redis and Sentinel can be exposed over the internet as raw TCP through a Control Plane [domain](/reference/domain), one public port per instance. Before enabling either:
+Redis and Sentinel can be exposed over the internet as raw TCP through a Control Plane [domain](/reference/domain), one public port per instance. **Each tier you expose needs its own password:** `redis.publicAccess.enabled` without `redis.passwordSecretName`, or `sentinel.publicAccess.enabled` without `sentinel.passwordSecretName`, is refused at render. Traffic on the public ports is not encrypted: the password and the data cross the internet in plain text. Before enabling either:
 
 1. **Enable the [dedicated load balancer](/reference/gvc#dedicated-load-balancer) on your GVC.** Arbitrary TCP ports need one, and it is a paid feature. This template deploys into a GVC you already own, so it cannot turn that on for you; a domain pointed at a GVC without one is created but never serves traffic.
 2. **Add the DNS records before the deploy that turns public access on.** Domain ownership is verified when the domain resource is first created; if the records are missing the deploy fails and the error lists the exact TXT and CNAME records required (see [Required DNS Records](/guides/configure-domain#required-dns-records)). Add them, then upgrade the release. Disable any DNS proxying — TCP traffic must pass straight through.
-3. **Decide who may connect.** `firewall.externalInboundAllowCIDR` defaults to `0.0.0.0/0` when public access is on; set it to the CIDRs your clients actually come from. Do not pin it to a single `/32` unless that address is genuinely static — when your office, VPN or NAT egress rotates its IP you lose access to your own cluster from outside.
+3. **Decide who may connect.** `firewall.externalInboundAllowCIDR` is empty by default, which allows `0.0.0.0/0` when public access is on and leaves the password as the only protection; set it to the CIDRs your clients actually come from. Do not pin it to a single `/32` unless that address is genuinely static — when your office, VPN or NAT egress rotates its IP you lose access to your own cluster from outside.
 
 | Workload | Public ports |
 |---|---|
@@ -288,11 +299,11 @@ Redis and Sentinel can be exposed over the internet as raw TCP through a Control
 | Sentinel | `26380`, `26381`, ... — one per location |
 
 ```bash
-redis-cli -h redis.my-domain.com -p 6380 ping            # Redis replica 0
-redis-cli -h redis-sentinel.my-domain.com -p 26380 ping  # Sentinel in the first location
+redis-cli -h redis.my-domain.com -p 6380 --no-auth-warning -a "$REDIS_PASSWORD" ping               # Redis replica 0
+redis-cli -h redis-sentinel.my-domain.com -p 26380 --no-auth-warning -a "$SENTINEL_PASSWORD" ping  # Sentinel in the first location
 ```
 
-Add `--no-auth-warning -a "$PASSWORD"` to either command when the matching tier has a password.
+Without the password, every command returns `NOAUTH Authentication required.`
 
 ### Firewall
 
@@ -304,7 +315,7 @@ firewall:
   # List your clients here; do not list this release's workloads.
   workloads: []
   #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
-  externalInboundAllowCIDR: "" # comma-separated; defaults to 0.0.0.0/0 when publicAccess is on
+  externalInboundAllowCIDR: "" # comma-separated, e.g. your clients' 203.0.113.0/24; empty = 0.0.0.0/0 when publicAccess is on
   externalOutboundAllowCIDR: "" # comma-separated
 ```
 
@@ -397,7 +408,7 @@ The job connects to the load-balanced Redis address, so the snapshot is taken fr
 
 1. Create an S3 bucket. Set `backup.aws.bucket` to its name and `backup.aws.region` to its region.
 2. [Create a cloud account](/guides/create-cloud-account) for your AWS account if you do not have one. Set `backup.aws.cloudAccountName` to its name.
-3. Create an IAM policy with the following JSON, replacing `YOUR_BUCKET_NAME`, and set `backup.aws.policyName` to its name. The workload identity is granted this policy and `cpln-connector` only — no broad managed policy:
+3. Create an IAM policy with the following JSON, replacing `YOUR_BUCKET_NAME`, and set `backup.aws.policyName` to its name. The workload identity is granted this policy only — no broad managed policy:
 
 ```json
 {
@@ -472,7 +483,7 @@ Lifecycle rules run in the background; objects are removed within about a day of
 The `redis:7.4` and `valkey/valkey:8.1.9` images also ship neither `aws` nor `gsutil`, so the object cannot be fetched from inside a Redis container.
 </Warning>
 
-What the backup is: a standard, gzipped RDB file. The upstream-documented way to read one is to start a standalone server of the **same engine** that wrote it (Valkey 8 cannot read an RDB written by Redis 7.4) with AOF disabled and the decompressed file in place as its `dump.rdb` — see [Restoring a backup in the Redis persistence documentation](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/#restoring-a-backup) — for example on a local machine with Docker. From there you can inspect the data or replay it into the cluster's current master with your own tooling (`redis-cli --scan` with `DUMP`/`RESTORE`, or a migration tool). Loading the file into this template's instances in place has not been tested; if you need that path, rehearse it against a throwaway release before relying on it, rather than attempting it for the first time during an incident.
+What the backup is: a standard, gzipped RDB file. The upstream-documented way to read one is to start a standalone server of the **same engine** that wrote it (Valkey 8 cannot read an RDB written by Redis 7.4) with AOF disabled and the decompressed file in place as its `dump.rdb` — see [Restoring a backup in the Redis persistence documentation](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/#restoring-a-backup) — for example on a local machine with Docker. From there you can inspect the data or replay it into the cluster's current master with your own tooling (`redis-cli --scan` with `DUMP`/`RESTORE`, or a migration tool). This template has no in-place restore. Rehearse the procedure on a scratch install before you rely on it.
 
 ### Upgrading from Version 2
 
@@ -541,6 +552,12 @@ global:
 Keep every other key as it is, including `engine`, which cannot change on an existing install. Every Redis and Sentinel replica in every location restarts at once, so treat the upgrade as a planned write outage.
 
 Afterwards the GVC belongs to you rather than to the release: `cpln helm uninstall` leaves it in place, and you delete it with `cpln gvc delete OLD_GVC_NAME` when you no longer need it. Details: [the keep-gvc script documentation](https://github.com/controlplane-com/templates/blob/main/scripts/README.md).
+
+### Upgrading from 3.x
+
+Version 4.0.0 refuses public access without a password on that tier. A release without public access, or with `passwordSecretName` set on every public tier, upgrades with no change. For a release with public access on and no password, create the missing secret or secrets ([Prerequisites](#prerequisites)) and set `redis.passwordSecretName` and `sentinel.passwordSecretName` in the same upgrade; the upgrade is refused until you do. Adding the Redis password restarts every Redis instance at once and Sentinel starts a failover, so plan it as a write outage (see [Important Notes](#important-notes)); clients must send the password from then on.
+
+Upgrading from 3.0.0 or earlier also turns on daily volume snapshots, and uninstalling takes a final snapshot. Set `redis.volumeset.snapshots.schedule: ""` and `sentinel.volumeset.snapshots.schedule: ""` to keep scheduled ones off. The cloud identity no longer attaches the `cpln-connector` AWS policy; only your bucket-scoped policy remains, and no action is needed.
 
 ### Scaling and Availability
 
@@ -649,9 +666,10 @@ Afterwards the GVC belongs to you rather than to the release: `cpln helm uninsta
 - **Every `helm upgrade` restarts all Redis instances in every location at once** — plan it as a short write outage and expect a new master.
 - **Pass `global.locations` from a values file**, never with `--set`, which replaces the list with a single entry.
 - **With `firewall.internalAllowType: workload-list`, list only your clients** — this release's own workloads are added for you.
-- **Public access needs the dedicated load balancer enabled on your GVC and the DNS records in place first**; otherwise the domain is rejected or never serves.
+- **Public access requires a password on each exposed tier**, the dedicated load balancer enabled on your GVC and the DNS records in place first; otherwise the chart refuses it, or the domain is rejected or never serves.
+- **Traffic on the public ports is not encrypted.** List only your clients' addresses in `firewall.externalInboundAllowCIDR`.
 - **Bucket backups have no verified in-place restore.** Treat them as portable RDB files; see [Restoring a Backup](#restoring-a-backup).
-- **Data survives an upgrade but not an uninstall** — `cpln helm uninstall` deletes both volume sets.
+- **Data survives an upgrade but not an uninstall** — `cpln helm uninstall` deletes both volume sets, after a final volume snapshot kept for the configured `retentionDuration`.
 
 ## External References
 

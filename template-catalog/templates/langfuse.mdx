@@ -134,7 +134,7 @@ Three things must exist before you install: the auth secret, the datastore crede
         Langfuse and ClickHouse reach GCS over its S3-compatible endpoint, so this path uses an HMAC key pair held in a second prerequisite secret rather than a Cloud Account.
 
         1. Create a GCS bucket and set `objectStore.gcp.bucket` to its name. Set `objectStore.provider` to `gcp`.
-        2. Create a service account, grant it `roles/storage.objectAdmin`, and create an HMAC key for it. In the console the same key lives under **Cloud Storage → Settings → Interoperability**.
+        2. Create a service account, grant it `roles/storage.objectAdmin` on the bucket only (no project-level role, which would reach every bucket in the project), and create an HMAC key for it. In the console the same key lives under **Cloud Storage → Settings → Interoperability**.
 
         ```bash
         gcloud config set project YOUR_PROJECT_ID
@@ -143,7 +143,7 @@ Three things must exist before you install: the auth secret, the datastore crede
 
         gcloud iam service-accounts create langfuse-storage
 
-        gcloud projects add-iam-policy-binding $(gcloud config get-value project) \
+        gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET_NAME \
           --member="serviceAccount:langfuse-storage@$(gcloud config get-value project).iam.gserviceaccount.com" \
           --role="roles/storage.objectAdmin"
 
@@ -180,7 +180,7 @@ Install from the marketplace registry, naming your auth secret, your three datas
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse \
-  --version 3.0.0 --gvc GVC_NAME \
+  --version 3.3.0 --gvc GVC_NAME \
   --set langfuse.auth.secretName=AUTH_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME \
   --set redis.credentialsSecretName=REDIS_SECRET_NAME \
@@ -241,7 +241,7 @@ langfuse:
   publicUrl: "" # custom domain WITH scheme, e.g. https://langfuse.example.com; empty = the platform canonical endpoint
 
   web:
-    image: langfuse/langfuse:4.70.1 # 4.70.1 or newer: the chart refuses older tags (Critical CVEs)
+    image: langfuse/langfuse:4.98.0 # 4.70.1 or newer: the chart refuses older tags (Critical CVEs)
     minReplicas: 2 # Keep at 2+ for zero-downtime rolling deploys
     maxReplicas: 5
     resources:
@@ -251,7 +251,7 @@ langfuse:
       maxMemory: 2Gi
 
   worker:
-    image: langfuse/langfuse-worker:4.70.1 # 4.70.1 or newer, same as the web image
+    image: langfuse/langfuse-worker:4.98.0 # 4.70.1 or newer, same as the web image
     replicas: 1
     resources:
       minCpu: 250m
@@ -289,6 +289,8 @@ These apply to the web tier only; the datastores are never reachable from outsid
 ```yaml
 postgres:
   image: postgres:19 # new installs; a release upgraded from 2.x keeps postgres:18 (see Upgrading from 2.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 2.x")
+    enabled: false
   resources:
     minCpu: 250m
     maxCpu: 1
@@ -426,7 +428,7 @@ Or enable the bundled [postgres](/template-catalog/templates/postgres) template'
 postgres:
   backup:
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 18
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.2.0 # PostgreSQL 19 client; also backs up a server pinned to 18
     schedule: "0 2 * * *"   # daily at 2am UTC
     provider: aws # Options: aws, gcp, or minio
     aws:
@@ -568,7 +570,7 @@ The traces list is now an **Observations** view filtered to `Is Root Observation
 
 ### Upgrading from 2.x
 
-New installs run PostgreSQL 19. A 2.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the Langfuse web and worker workloads cannot reach their database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+New installs run PostgreSQL 19. A 2.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart converts data only when you turn on the in-place upgrade below: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the Langfuse web and worker workloads cannot reach their database, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
@@ -579,10 +581,35 @@ Nothing else changes for an existing release: Redis, ClickHouse and the bucket k
 **Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse --version 3.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse --version 3.3.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
-**Move to PostgreSQL 19, side by side.** Langfuse gets a new endpoint, and ingestion pauses during the copy. What the new release takes over:
+**Move to PostgreSQL 19 in place (recommended).** The chart converts the existing data with `pg_upgrade` (the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image) and keeps the same release, endpoint and credentials. The database is down while its data is converted, and Langfuse reconnects when it is back.
+
+1. Take a backup first (see [Backing Up](#backing-up)), or a snapshot of the `RELEASE_NAME-pg-vs` volume set.
+2. Upgrade with the in-place upgrade on, and remove any `postgres.image: postgres:18` pin from your values file:
+
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse --version 3.3.0 --gvc GVC_NAME -f my-values.yaml \
+     --set postgres.majorUpgrade.enabled=true
+   ```
+
+3. Wait until the logs show the conversion finished:
+
+   ```bash
+   cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+   ```
+
+4. Upgrade again with it off. The database restarts once more, on the `postgres:19` image:
+
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse --version 3.3.0 --gvc GVC_NAME -f my-values.yaml \
+     --set postgres.majorUpgrade.enabled=false
+   ```
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original PostgreSQL 18 files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading from 3.x](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.3.0/README.md#upgrading-from-3x) in the postgres README, using `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
+**Or move to PostgreSQL 19 side by side.** Langfuse gets a new endpoint, and ingestion pauses during the copy. What the new release takes over:
 
 | Data | How it moves |
 |---|---|
@@ -665,6 +692,14 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/langfuse
    ```
 
    Then uninstall the old release with `cpln helm uninstall`. That deletes its volumes; the bucket and the prerequisite secrets stay, because the new release uses them.
+
+### Upgrading from 3.0.0
+
+3.1.0 moves the bundled PostgreSQL to template version 4.2.0 (from 4.1.0). Keep the same values file and secrets. With backups on, the backup job now verifies each upload and needs only write and read: to take delete away from it, replace its credential as in the postgres template's [Upgrading to 4.2.0](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#upgrading-to-420-tighten-the-backup-credential) (AWS: the IAM policy's JSON; MinIO: a new writer user and secret; Google Cloud Storage: nothing to do). If you set `postgres.backup.image` yourself, use 19.2.0 or later.
+
+### Upgrading from 3.2.0
+
+3.3.0 moves Langfuse (web and worker) from 4.70.1 to **4.98.0**. No values change: upgrade with the values you already use; if your values set `langfuse.web.image` or `langfuse.worker.image`, change them to the 4.98.0 tags or remove them. The web workload applies the new PostgreSQL and ClickHouse migrations at start, so rolling back to 3.2.0 afterwards is not supported: back up the bundled database first (see [Backing Up](#backing-up)) if you need a way back.
 
 ### Rotating Credentials
 
@@ -760,7 +795,7 @@ Between the datastore restarting and the Langfuse workloads coming back, Langfus
   <Accordion title="ClickHouse starts on GCS but object storage operations fail with an auth error">
     **Symptom:** `RELEASE_NAME-langfuse-clickhouse` becomes ready, but writes to the bucket fail with an access or signature error in its logs.
 
-    **Cause:** on the `gcp` path ClickHouse reads the HMAC pair from the `accessKeyId` and `secretAccessKey` keys of the secret named by `objectStore.gcp.credentialsSecretName`. A wrong key name, a key for a different service account, or a service account without `roles/storage.objectAdmin` all surface here.
+    **Cause:** on the `gcp` path ClickHouse reads the HMAC pair from the `accessKeyId` and `secretAccessKey` keys of the secret named by `objectStore.gcp.credentialsSecretName`. A wrong key name, a key for a different service account, or a service account without `roles/storage.objectAdmin` on the bucket all surface here.
 
     **Fix:** check the secret's keys with `cpln secret reveal GCS_CREDENTIALS_SECRET_NAME -o yaml`, confirm the HMAC key belongs to the service account that was granted access, then force a redeployment:
 
@@ -773,7 +808,8 @@ Between the datastore restarting and the Langfuse workloads coming back, Langfus
 
 ## Important Notes
 
-- Upgrading a 2.x release needs `postgres.image: postgres:18` in your values on that and every later upgrade, or the database refuses to start (data untouched). Moving the data to PostgreSQL 19 is a copy into a new release that reuses the bucket and the secrets. See [Upgrading from 2.x](#upgrading-from-2-x).
+- Upgrading a 2.x release needs either `postgres.image: postgres:18` in your values on that and every later upgrade, or the one-time `postgres.majorUpgrade.enabled=true` conversion to PostgreSQL 19. Otherwise the database refuses to start (data untouched). See [Upgrading from 2.x](#upgrading-from-2-x).
+- Upgrading from 3.2.0 migrates the PostgreSQL and ClickHouse schemas at start and cannot be rolled back. See [Upgrading from 3.2.0](#upgrading-from-3-2-0).
 - Upgrading from 2.x turns on daily snapshots of the PostgreSQL volume, and from 2.0.0 or earlier of the ClickHouse volume too. Set `postgres.volumeset.snapshots.schedule: ""` or `clickhouse.volumeset.snapshots.schedule: ""` to keep them off.
 - Create the auth, database, Redis and ClickHouse credentials secrets **before** installing; a missing one leaves the workloads waiting on a secret that does not exist, named only in `status.versions[].message` of `cpln workload get-deployments RELEASE_NAME-langfuse-web --gvc GVC_NAME -o yaml`.
 - Rotating any of these secrets needs a forced redeployment; the database password also needs `ALTER ROLE` first (see [Rotating Credentials](#rotating-credentials)).

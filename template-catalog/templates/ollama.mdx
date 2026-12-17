@@ -1,13 +1,13 @@
 ---
 title: Ollama
 icon: /template-catalog/templates/icons/ollama.png
-description: Deploy Ollama on Control Plane using the Template Catalog. A single-replica, GPU-backed Ollama model server with Open WebUI bundled as a sidecar, a persistent volume for pulled models, and a default model preselected in the UI. Deploys into an existing GVC; no prerequisite secrets.
+description: Deploy Ollama on Control Plane. A single-replica, GPU-backed model server with Open WebUI as a sidecar and a persistent model volume. The admin is created at first boot and sign-up is off. Deploys into an existing GVC; an admin secret and a session key secret must exist first.
 keywords: ['local llm', 'self-hosted ai', 'open source llm', 'llama', 'mistral', 'qwen', 'gemma', 'inference server', 'gpu workload', 'private ai', 'chat ui', 'ollama api', 'open webui', 'ollama template']
 ---
 
 ## Overview
 
-Ollama is an open-source server for running open-weight large language models on your own infrastructure. This template deploys a single-replica Ollama server together with an Open WebUI sidecar in the same workload: the Ollama HTTP API listens on port `11434` for other workloads in the GVC, and the chat UI on port `8080` is the surface the public endpoint serves. Pulled models and the UI's state live on one persistent volume. `defaultModel` sets the model Open WebUI preselects; pull it once by hand after install (see [Installation](#installation)).
+Ollama is an open-source server for running open-weight large language models on your own infrastructure. This template deploys a single-replica Ollama server together with an Open WebUI sidecar in the same workload: the Ollama HTTP API listens on port `11434` for other workloads in the GVC, and the chat UI on port `8080` is the surface the public endpoint serves. Pulled models and the UI's state live on one persistent volume. Open WebUI starts with the administrator account from a secret you create first and with self-service sign-up off, so the public endpoint is safe from the first request. `defaultModel` sets the model Open WebUI preselects; pull it once by hand after install (see [Installation](#installation)).
 
 <Note>
 This template deploys into an existing [GVC](/reference/gvc) that you already have. It does not create, provision, or manage a GVC. GPU-enabled locations are available across several cloud providers; a GVC with more than one location runs one replica of this workload in each.
@@ -21,26 +21,61 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Volume Set | `RELEASE_NAME-ollama-vs` | `ext4` volume mounted at `/root/.ollama` (models) and `/app/backend/data` (Open WebUI state); final snapshot on delete | — |
 | Secret | `RELEASE_NAME-ollama-secret` | Opaque startup script mounted at `/startup/entrypoint.sh`; starts the Ollama server | — |
 | Identity | `RELEASE_NAME-ollama-identity` | Identity the workload runs as | — |
-| Policy | `RELEASE_NAME-ollama-policy` | `reveal` on exactly `RELEASE_NAME-ollama-secret` | — |
+| Policy | `RELEASE_NAME-ollama-policy` | `reveal` on exactly `RELEASE_NAME-ollama-secret` and your two prerequisite secrets (admin account and session signing key) | — |
 
 Open WebUI reaches Ollama over the container's loopback (`http://localhost:11434`) and lists `defaultModel` as its default selection, so the two containers need no network configuration between them.
 
 ## Prerequisites
 
-None for a default install. No secret, bucket, or cloud account is required; the only external dependency is outbound internet access so models can be pulled from the Ollama registry.
+**Two secrets must exist before you install or upgrade**: the Open WebUI administrator account and the key that signs its sessions. Both are credentials you own, so they live in secrets rather than Helm values. Secrets are org-level, so no GVC flag is involved.
 
-Two org-level requirements are the usual first blockers:
+<Steps>
+  <Step title="Create the admin account secret">
+    Store the administrator's email and password in a [dictionary secret](/guides/create-secret/dictionary) with the keys `email` and `password`. Open WebUI creates this administrator at first boot, before it serves anything:
+
+    ```bash
+    cpln secret create-dictionary --name ADMIN_SECRET_NAME \
+      --entry email=you@example.com \
+      --entry password='YOUR-STRONG-PASSWORD'
+    ```
+
+    Set `admin.secretName` to this name. The secret is read on first boot only; change the password later in the UI (**Settings → Account**).
+  </Step>
+  <Step title="Create the session signing key secret">
+    Generate a random key and store it as the payload of an [opaque secret](/guides/create-secret/opaque) with `plain` encoding:
+
+    ```bash
+    printf '%s' "$(openssl rand -base64 32)" | cpln secret create-opaque --name SESSION_KEY_SECRET_NAME --encoding plain -f -
+    ```
+
+    Set `auth.secretKeyName` to this name. The key signs every session: keep it forever, because replacing it signs every user out.
+  </Step>
+</Steps>
+
+<Warning>
+**Create both secrets before installing, or the deployment wedges silently.** A name that points at a secret which does not exist installs "successfully" and then never starts. The container never runs, so `cpln logs` returns **zero lines**. The one place the reason appears is `status.versions[].message`:
+
+```bash
+cpln workload get-deployments RELEASE_NAME-ollama --gvc GVC_NAME -o yaml
+```
+
+After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-ollama --gvc GVC_NAME`.
+</Warning>
+
+Two org-level requirements are the usual next blockers:
 
 - **GPU enablement** — the default `workload.containers.api.gpu` requests one NVIDIA T4. GPU resources must be enabled for your org by Control Plane support before a GPU workload can schedule. To run on CPU only, pass `--set workload.containers.api.gpu=null` at install; the chart omits the GPU block when the value is empty.
-- **Quota** — the default install requests 6 CPU and 8Gi of memory for the Ollama container plus 500m and 1Gi for the UI. If your org is at the default quotas, request an increase first.
+- **Quota** — the default install requests 6 CPU and 8Gi of memory for the Ollama container plus 500m and 2Gi for the UI. If your org is at the default quotas, request an increase first.
 
 ## Installation
 
-A default install needs no `--set` values:
+Name the two prerequisite secrets:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/ollama \
-  --version 1.2.0 --gvc GVC_NAME
+  --version 2.0.0 --gvc GVC_NAME \
+  --set admin.secretName=ADMIN_SECRET_NAME \
+  --set auth.secretKeyName=SESSION_KEY_SECRET_NAME
 ```
 
 The install does not download a model. Once the workload is ready, pull the model named by `defaultModel` (`llama3` by default) once by hand; it lands on the volume and survives restarts:
@@ -84,6 +119,20 @@ Any model from the [Ollama library](https://ollama.com/library) can be named her
 defaultModel: llama3
 ```
 
+### Open WebUI Sign-in
+
+The two prerequisite secrets, referenced by name. Self-service sign-up is off; add users from the user menu → **Admin Panel → Users**, or open sign-up in **Settings → Admin → Authentication** (New Sign Ups).
+
+```yaml
+admin:
+  secretName: my-ollama-admin
+auth:
+  secretKeyName: my-ollama-secret-key
+```
+
+- `admin.secretName` — dictionary secret (keys `email`, `password`) the administrator is created from. It is read only while Open WebUI has no accounts, so changing the secret later changes no login.
+- `auth.secretKeyName` — opaque secret holding the session signing key. It must never change after install.
+
 ### Containers
 
 Both containers run in the one workload. `api` is the Ollama server; `gpu` is rendered only when present, so clear it (`--set workload.containers.api.gpu=null`) to run on CPU alone. Large models need more CPU and memory than the defaults; size the `api` container for the models you intend to run.
@@ -113,7 +162,7 @@ workload:
 
 ### Storage
 
-One volume holds both the pulled models and the Open WebUI database. Models are large: a 10 GiB volume fills quickly once a second model is pulled, so either start larger or enable autoscaling.
+One volume holds both the pulled models and the Open WebUI database. The schedule is a 5-field cron in UTC with a single fixed minute; the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule. Models are large: a 10 GiB volume fills quickly once a second model is pulled, so either start larger or enable autoscaling.
 
 ```yaml
 volumeset:
@@ -125,7 +174,8 @@ volumeset:
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
   performanceClass: general-purpose-ssd
   snapshots:
-    retentionDuration: 7d
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
 ### Firewall
@@ -147,7 +197,7 @@ Controls which workloads can reach the Ollama API on `11434` over internal DNS. 
 
 ```yaml
 internal_access:
-  type: same-gvc # options: same-gvc, same-org, workload-list
+  type: same-gvc # options: none, same-gvc, same-org, workload-list
   workloads:  # Note: can only be used if type is same-gvc or workload-list
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
@@ -187,7 +237,7 @@ entrypoint:
 | Open WebUI (browser) | `status.canonicalEndpoint` of `RELEASE_NAME-ollama` | Read it with `cpln workload get RELEASE_NAME-ollama --gvc GVC_NAME -o yaml`; reachable from the CIDRs in `firewall.external.inboundAllowCIDR` |
 | Ollama API (other workloads) | `http://RELEASE_NAME-ollama.GVC_NAME.cpln.local:11434` | Only callers admitted by `internal_access.type`; no authentication of its own |
 | Ollama API (your machine) | `cpln port-forward RELEASE_NAME-ollama 11434:11434 --gvc GVC_NAME`, then `http://localhost:11434` | Works with the external firewall closed |
-| Credentials | None for the API; the Open WebUI account you register at first run | The first account registered becomes the administrator |
+| Credentials | None for the API; for Open WebUI, the `email` and `password` from your admin secret | Read them with `cpln secret reveal ADMIN_SECRET_NAME -o yaml` |
 
 Verify the server is up and see which models are on the volume:
 
@@ -210,13 +260,13 @@ Other templates in this catalog that consume Ollama over that internal URL inclu
 
 ### First Run
 
-Open WebUI has no preset credentials: the first account to register becomes the administrator, and the UI is public as soon as the workload is ready. Open the canonical endpoint and register your admin account immediately after install. If the endpoint must not be reachable from the internet before that happens, install with `firewall.external.inboundAllowCIDR` narrowed to your own address range and widen it afterwards. Open WebUI's own setup (users, sign-up policy, additional model pulls) is documented in the [Open WebUI documentation](https://docs.openwebui.com/).
+Open the canonical endpoint and sign in with the `email` and `password` from your admin secret. The account exists before the UI serves its first request, and self-service sign-up is off. Add more users from the user menu → **Admin Panel → Users**, or open self-service sign-up in **Settings → Admin → Authentication** (New Sign Ups). Open WebUI's own setup (users, additional model pulls) is documented in the [Open WebUI documentation](https://docs.openwebui.com/).
 
 ## Operations
 
 ### Backing Up
 
-Backups are platform volume snapshots of `RELEASE_NAME-ollama-vs`; no cloud account or bucket is involved. The chart configures no snapshot schedule — it sets a 7-day `retentionDuration` and takes a final snapshot when the volume set is deleted. Take a snapshot by hand before an upgrade or a large model change:
+Backups are platform volume snapshots of `RELEASE_NAME-ollama-vs`; no cloud account or bucket is involved. `volumeset.snapshots.schedule` takes a daily snapshot at 03:00 UTC by default (`""` turns scheduled snapshots off), each kept for `retentionDuration`, and a final snapshot is taken when the volume set is deleted. Take a snapshot by hand before an upgrade or a large model change:
 
 ```bash
 cpln volumeset snapshot create RELEASE_NAME-ollama-vs --gvc GVC_NAME --snapshot-name before-upgrade
@@ -253,6 +303,20 @@ Version 1.2.0 moves Open WebUI from `v0.11.0` to `v0.12.4`, whose image fixes Cr
 - **Every user is signed out once** by the upgrade and signs in again.
 - **Open WebUI's memory default rises from 1Gi to 2Gi.** A `workload.containers.ui.resources.memory` of 1Gi in your values keeps the old limit, and v0.12.4 then intermittently fails API calls.
 - **Custom functions and tools that install pip packages need versions that support Python 3.12**, which the image now runs.
+
+### Upgrading from 1.2.0 or Earlier
+
+Version 1.3.0 turned on daily volume snapshots; earlier versions kept snapshots for 7 days but never scheduled any. Set `volumeset.snapshots.schedule: ""` to keep them off.
+
+### Upgrading from 1.3.0
+
+Earlier versions started Open WebUI with no account, so the first person to reach the endpoint and sign up became its administrator. Version 2.0.0 creates the admin from a secret and keeps sign-up off.
+
+1. **Create both secrets from [Prerequisites](#prerequisites) before you upgrade**, and add `admin.secretName` and `auth.secretKeyName` to your values.
+2. **An install that already has accounts keeps them.** Open WebUI creates the admin from the secret only while its database has no users, so your existing administrator and users sign in as before, and the sign-up setting stored in Open WebUI stays as it is. Check that New Sign Ups is off in **Settings → Admin → Authentication** unless you meant to open it.
+3. **An install where nobody has signed up yet** gets the admin from the secret on the upgrade.
+4. **Every user is signed out once.** From 2.0.0 the signing key comes from your secret, so sessions also survive restarts.
+5. **The upgrade can wait up to about 10 minutes** while the platform grants access to the new secrets. If `RELEASE_NAME-ollama` has not moved to the new version after 5 minutes, run `cpln workload force-redeployment RELEASE_NAME-ollama --gvc GVC_NAME`.
 
 ### Scaling and Availability
 
@@ -300,7 +364,9 @@ The workload is fixed at one replica. A GVC with several locations runs one repl
 ## Important Notes
 
 - **GPU and quota are the usual first blockers.** The default requests one NVIDIA T4, 6 CPU and 8Gi of memory; GPU access must be enabled by Control Plane support and the rest must fit your org quota.
-- **Register the admin account right after install.** The Open WebUI is public by default and the first account to register becomes the administrator — see [First Run](#first-run).
+- **Create both secrets before installing.** A missing secret leaves the deployment waiting with empty `cpln logs` — see [Prerequisites](#prerequisites).
+- **The admin secret is read on first boot only.** Change the admin password in Open WebUI (**Settings → Account**); editing the secret afterwards changes no login.
+- **Never replace the signing-key secret's value.** Every user is signed out.
 - **Do not route public traffic to `11434`.** The Ollama API has no authentication; reach it only over internal DNS (`internal_access`) or a port-forward.
 - **Models live on the volume set, and uninstall deletes it.** A final snapshot is taken on delete, but every model must be pulled again after a reinstall; size the volume for what you intend to run.
 - **Pull the default model after install.** `defaultModel` only sets the model Open WebUI preselects; run `ollama pull` once in the `ollama` container before chatting.

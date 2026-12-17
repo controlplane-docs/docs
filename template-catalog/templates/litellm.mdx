@@ -86,7 +86,7 @@ Once both dictionary secrets exist, install from the marketplace registry, point
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 2.2.0 --gvc GVC_NAME \
   --set secrets.name=LITELLM_SECRET_NAME \
   --set postgres.config.credentialsSecretName=my-litellm-db-credentials
 ```
@@ -175,6 +175,8 @@ The database is the [postgres](/template-catalog/templates/postgres) template as
 ```yaml
 postgres:
   image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18 (see Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-litellm-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -192,7 +194,7 @@ postgres:
     provider: aws # aws | gcp | minio
 ```
 
-The default backup image is `postgres-backup:19.1.0`, a PostgreSQL 19 client that also backs up a server pinned to 17 or 18.
+The default backup image is `postgres-backup:19.2.0`, a PostgreSQL 19 client that also backs up a server pinned to 17 or 18.
 
 ### Bundled Redis
 
@@ -325,32 +327,19 @@ Scheduled backups of the bundled PostgreSQL are off by default. Enabling `postgr
         If you do not have one, [create a cloud account](/guides/create-cloud-account) for the AWS account holding the bucket. Set `postgres.backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an IAM policy with the JSON below (replace `YOUR_BUCKET_NAME`) and set `postgres.backup.aws.policyName` to its name:
+        Create an IAM policy with the JSON below that can write and read back its uploads to verify them but cannot delete (replace `BUCKET_NAME`, and `PREFIX` with your `postgres.backup.aws.prefix`, for example `postgres/backups`) and set `postgres.backup.aws.policyName` to its name:
 
         ```json
         {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": [
-                "s3:GetObject",
-                "s3:PutObject",
-                "s3:DeleteObject",
-                "s3:ListBucket",
-                "s3:GetObjectVersion",
-                "s3:DeleteObjectVersion",
-                "s3:GetBucketLocation",
-                "s3:AbortMultipartUpload",
-                "s3:ListBucketMultipartUploads",
-                "s3:ListMultipartUploadParts"
-              ],
-              "Resource": [
-                "arn:aws:s3:::YOUR_BUCKET_NAME",
-                "arn:aws:s3:::YOUR_BUCKET_NAME/*"
-              ]
-            }
-          ]
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "WriteAndVerifyPostgresBackups",
+                    "Effect": "Allow",
+                    "Action": ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"],
+                    "Resource": "arn:aws:s3:::BUCKET_NAME/PREFIX/*"
+                }
+            ]
         }
         ```
       </Step>
@@ -376,7 +365,7 @@ Scheduled backups of the bundled PostgreSQL are off by default. Enabling `postgr
         [Create a cloud account](/guides/create-cloud-account) for the GCP project holding the bucket and set `postgres.backup.gcp.cloudAccountName` to its name.
       </Step>
       <Step title="Grant storage access">
-        Grant the cloud account's service account the **Storage Admin** (`roles/storage.admin`) role on the project. The chart additionally binds the identity to `roles/storage.objectAdmin` on exactly the bucket in `postgres.backup.gcp.bucket`.
+        Grant the cloud account's service account the **Storage Admin** (`roles/storage.admin`) role on the project. The chart binds the identity to `roles/storage.objectCreator` and `roles/storage.objectViewer` on exactly the bucket in `postgres.backup.gcp.bucket` (create and read, no delete).
       </Step>
     </Steps>
   </Tab>
@@ -477,16 +466,49 @@ Then upgrade with `redis.redis.auth.fromSecret.enabled: true`, `redis.redis.auth
 
 ### Upgrading from 1.x
 
-New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. The chart never converts data in place: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the proxy stays not ready without its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
+New installs run PostgreSQL 19. A 1.x release's data directory was created by PostgreSQL 18 (or the major of the `postgres.image` it ran), and a data directory only opens with its own major. An image change alone never converts data: before PostgreSQL starts, a guard compares the two majors, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, the proxy stays not ready without its database, and the logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run.
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm \
+      --version 2.2.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm \
+      --version 2.2.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18:** run the upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm --version 2.2.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Rename the Redis and Sentinel limits:** 2.0.0 moves the bundled Redis to template version 3.9.2, which names the limits `maxCpu`/`maxMemory`. A values file that still sets `redis.redis.resources.cpu`/`memory` or `redis.sentinel.resources.cpu`/`memory` is refused at render, before anything changes; rename them. The Console upgrade wizard renames them for you. Redis stays on `redis:7.4`.
@@ -510,6 +532,13 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/litellm 
    ```
 
 5. Start the new proxy (`cpln workload start NEW_RELEASE-litellm --gvc GVC_NAME`), sign in to the Admin UI with the master key and check your keys, models and spend, then point clients at the new endpoint (the in-GVC address is now `http://NEW_RELEASE-litellm.GVC_NAME.cpln.local:4000`; virtual keys keep working). Then uninstall the old release, which deletes its database volume.
+
+### Upgrading from 2.0.0
+
+2.1.0 moves the bundled PostgreSQL to template version 4.2.0 and the bundled Redis to 4.0.0. Keep the same values file and secrets; nothing else changes on upgrade.
+
+- **Database backups are verified** (see [Backing Up](#backing-up)). If backups are on, you can also take the delete permission away from the backup credential, as in "Upgrading to 4.2.0" in the [`postgres` template README](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md); the backups keep working with the credential you have.
+- **The bundled Redis refuses public access without a password.** This template never turns it on; a values file that turns on public access for a Redis tier (`redis.redis.publicAccess` or `redis.sentinel.publicAccess`) without that tier's password is refused at render.
 
 ### Rotating the Redis Password
 
@@ -615,7 +644,7 @@ The bundled Redis is already highly available: three Redis replicas with three S
 
 ## Important Notes
 
-- **Upgrading a 1.x release needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release that keeps the same keys secret. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place; the alternative is a copy into a new release. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Upgrading from 1.x turns on daily snapshots of the database volume** (`postgres.volumeset.snapshots.schedule`); set it to `""` to keep them off.
 - **Create every prerequisite secret before installing.** `secrets.name` must be a dictionary secret with `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, and every `litellm.providerEnv` key; `postgres.config.credentialsSecretName` one with `username`, `password` and `database`; and, with Redis auth on, `redis.redis.auth.fromSecret.name` one with `password`. A missing one wedges the deployment silently.
 - **Never rotate `LITELLM_SALT_KEY`.** It encrypts the provider keys stored in PostgreSQL; changing it corrupts every stored key. The master key may be rotated — force a redeployment of `RELEASE_NAME-litellm` afterwards so the proxy picks up the new value.

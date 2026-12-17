@@ -45,7 +45,7 @@ In HA mode with `postgresHA.backup.mode: wal-g`, no backup cron workload is crea
 
 <Steps>
   <Step title="Create the root credentials secret">
-    A [dictionary secret](/guides/create-secret/dictionary) holding `CLIENT_ID` and `CLIENT_SECRET`. These become the realm's root principal at bootstrap, and they are what Trino, Spark and any other Iceberg REST client authenticate with. **Neither value may contain a comma.**
+    A [dictionary secret](/guides/create-secret/dictionary) holding `CLIENT_ID` and `CLIENT_SECRET`. These become the realm's root principal at bootstrap, and they are what Trino, Spark and any other Iceberg REST client authenticate with.
 
     ```bash
     cpln secret create-dictionary --name ROOT_CREDENTIALS_SECRET_NAME \
@@ -103,7 +103,7 @@ Install with your three secret names:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 3.1.0 --gvc GVC_NAME \
   --set rootCredentials.secretName=ROOT_CREDENTIALS_SECRET_NAME \
   --set tokenSigningKey.secretName=SIGNING_KEY_SECRET_NAME \
   --set postgres.config.credentialsSecretName=DB_CREDENTIALS_SECRET_NAME
@@ -191,7 +191,7 @@ tokenSigningKey:
 - `tokenSigningKey.secretName` — The prerequisite opaque secret whose payload is the shared token signing key. Required.
 
 <Warning>
-**Root credentials are write-once.** They are applied when the realm is first bootstrapped, and changing the secret afterwards has no effect on the existing realm. To rotate, create a new principal through the Polaris management API. Rotating the **signing key** does take effect once the server is redeployed, and it invalidates every outstanding token, so clients must request a new one.
+**Root credentials are write-once.** They are applied when the realm is first bootstrapped, and changing the secret afterwards has no effect on the existing realm. To rotate the root secret, use the `reset` call in [Upgrading from 2.1.0 or earlier](#upgrading-from-2-1-0-or-earlier), then save the new value in the secret. Rotating the **signing key** does take effect once the server is redeployed, and it invalidates every outstanding token, so clients must request a new one.
 </Warning>
 
 ### Object Storage
@@ -251,6 +251,8 @@ The default metastore. Exactly one of `postgres` and `postgresHA` must be enable
 postgres:
   enabled: true
   image: postgres:19 # new installs; a release upgraded from 1.x keeps postgres:18 (see Upgrading from 1.x)
+  majorUpgrade:   # in-place PostgreSQL 18 → 19: true for one upgrade, then back to false (README, "Upgrading from 1.x")
+    enabled: false
   config:
     credentialsSecretName: my-polaris-db-credentials # PREREQUISITE dictionary secret (username, password, database) — must exist BEFORE install
   resources:
@@ -263,7 +265,7 @@ postgres:
 
   backup: # optional database backups (Postgres 17+) — see README storage setup
     enabled: false
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.1.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.2.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
     schedule: "0 2 * * *"
     resources:
       cpu: 100m
@@ -534,7 +536,7 @@ In HA mode, `postgresHA.backup.mode` selects `logical` (a scheduled dump from th
         If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your AWS account. Set `backup.aws.cloudAccountName` to its name.
       </Step>
       <Step title="Create a bucket-scoped IAM policy">
-        Create an AWS IAM policy with the JSON below (replace `YOUR_BUCKET`), then set `backup.aws.policyName` to the policy's name. The backup identity carries only this policy, so it must hold every action below (WAL-G mode uses the multipart and version actions):
+        Create an AWS IAM policy with the JSON below (replace `YOUR_BUCKET`), then set `backup.aws.policyName` to the policy's name. The backup identity carries only this policy. For the single-instance metastore the backup job only writes and reads back what it uploaded, so it needs just `s3:PutObject`, `s3:GetObject` and `s3:AbortMultipartUpload` on the bucket's backup prefix, with no delete (the [postgres README](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#aws-s3) has the JSON). The HA metastore needs every action below (WAL-G mode uses the multipart and version actions):
 
         ```json
         {
@@ -569,7 +571,7 @@ In HA mode, `postgresHA.backup.mode` selects `logical` (a scheduled dump from th
         Create a GCS bucket. Set `backup.gcp.bucket` to its name.
       </Step>
       <Step title="Set up a Cloud Account">
-        If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your GCP project and grant its service account the **Storage Admin** role (`roles/storage.admin`), so Control Plane can bind the workload identity to the bucket. Set `backup.gcp.cloudAccountName` to its name. The template binds the identity to `roles/storage.objectAdmin` on exactly that bucket.
+        If you do not have one, [create a Cloud Account](/guides/create-cloud-account) for your GCP project and grant its service account the **Storage Admin** role (`roles/storage.admin`), so Control Plane can bind the workload identity to the bucket. Set `backup.gcp.cloudAccountName` to its name. The template binds the identity to exactly that bucket: Storage Object Creator and Viewer for the single-instance metastore, `roles/storage.objectAdmin` for HA.
       </Step>
     </Steps>
   </Tab>
@@ -715,16 +717,49 @@ The upgrade restarts the bundled PostgreSQL too (it now reads the new secret), s
 
 To move an existing HA cluster to PostgreSQL 18, copy it into a new release: follow [Upgrading an existing cluster to PostgreSQL 18](https://github.com/controlplane-com/templates/blob/main/postgres-highly-available/versions/3.0.0/README.md#upgrading-an-existing-cluster-to-postgresql-18) in the `postgres-highly-available` README, with a new Polaris release (same three prerequisite secrets, same `realm`) in place of the second database release, and the old release's `-polaris` workload stopped during the copy.
 
-**Single-instance metastore (`postgres.enabled: true`, the default)** now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and the chart never converts it in place: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Polaris and its bootstrap workload wait for the metastore, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
+**Single-instance metastore (`postgres.enabled: true`, the default)** now installs PostgreSQL 19, while a 1.x release's database is PostgreSQL 18. A data directory only opens with its own major, and an image change alone never converts it: before PostgreSQL starts, a guard compares the two, and on a mismatch it does not start the server and changes nothing on the volume. `RELEASE_NAME-postgres` then stays not ready, Polaris and its bootstrap workload wait for the metastore, and the database logs repeat `[pg-guard] REFUSING TO START` with the exact `--set postgres.image=...` to run:
 
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --since 15m
 ```
 
+**Move to PostgreSQL 19 in place (recommended).** The release, endpoint and credentials stay the same, and the app reconnects when the database is back. The database is down while its data is converted. The chart runs `pg_upgrade` with the [pgautoupgrade](https://github.com/pgautoupgrade/docker-pgautoupgrade) image.
+
+<Steps>
+  <Step title="Take a backup">
+    Run a backup first, or check that the latest snapshot of the `RELEASE_NAME-pg-vs` volume set is recent.
+  </Step>
+  <Step title="Upgrade with the in-place upgrade on">
+    Remove any `postgres.image: postgres:18` pin from your values file first.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=true
+    ```
+  </Step>
+  <Step title="Wait for the conversion to finish">
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "Upgrade to PostgreSQL"' --since 30m
+    ```
+  </Step>
+  <Step title="Turn the in-place upgrade off">
+    The database restarts once more, on the `postgres:19` image. Keep it off in your values from then on.
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris \
+      --version 3.1.0 --gvc GVC_NAME \
+      -f my-values.yaml --set postgres.majorUpgrade.enabled=false
+    ```
+  </Step>
+</Steps>
+
+If the logs repeat `[pg-upgrade] HOLDING` instead, the conversion stopped before it finished and the original files are in `PGDATA/old`. Follow "If the upgrade is interrupted" under [Upgrading From 3.x](/template-catalog/templates/postgres#upgrading-from-3-x) in the PostgreSQL template, with `postgres.majorUpgrade.enabled=false` and `postgres.image=postgres:18` in place of the keys shown there.
+
 **Stay on PostgreSQL 18:** upgrade with the image pinned, and keep `postgres.image: postgres:18` in your values file for every later upgrade (`cpln helm upgrade` does not reuse the installed values). The Console upgrade wizard keeps the installed image for you.
 
 ```bash
-cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris --version 2.0.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris --version 3.1.0 --gvc GVC_NAME -f my-values.yaml --set postgres.image=postgres:18
 ```
 
 **Move to PostgreSQL 19, side by side.** Every catalog, namespace, table pointer, principal, grant and the realm itself live in one schema of the metastore database (`polaris_schema`, owned by the credentials secret's `username`), so a dump of that database carries the whole catalog; the Iceberg data stays where it is in your bucket. Polaris gets a new endpoint, so query engines are repointed at the end, and catalog writes pause during the copy:
@@ -759,6 +794,36 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/polaris 
 5. Get a token from `http://NEW_RELEASE-polaris.GVC_NAME.cpln.local:8181` (see [Connecting](#connecting)) with the client credentials your engines already use, and list your catalogs (`GET /api/management/v1/catalogs`). Principals created through the management API came across with the copy and keep their credentials.
 6. Point your query engines at the new release (the `iceberg.rest-catalog.uri` of the `trino` template, or your public endpoint), then uninstall the old release (this deletes its volumes).
 
+### Upgrading from 2.0.0 or earlier
+
+The upgrade turns on daily snapshots of the database volumes (and, in highly available mode, its etcd volumes), kept 7 days. Earlier versions never scheduled any. Set `postgres.volumeset.snapshots.schedule: ""`, `postgresHA.volumeset.snapshots.schedule: ""` and `postgresHA.etcd.volumeset.snapshots.schedule: ""` to keep them off.
+
+### Upgrading from 2.1.0 or earlier
+
+Nothing to change in your values: the bootstrap workload re-runs, finds the realm already bootstrapped, and changes nothing. It now hands the root credentials to the admin tool in a private file instead of on its command line, so they no longer reach the logs. Versions 2.1.0 and earlier wrote the root client secret to the logs, so rotate it once the upgrade is ready:
+
+```bash
+POLARIS_URL=https://YOUR_POLARIS_ENDPOINT   # or http://localhost:8181 through cpln port-forward
+TOKEN=$(curl -s "$POLARIS_URL/api/catalog/v1/oauth/tokens" --user "CLIENT_ID:CLIENT_SECRET" \
+  -d grant_type=client_credentials -d scope=PRINCIPAL_ROLE:ALL | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+
+### Upgrading from 2.x
+
+3.0.0 moves the bundled metastore to `postgres-highly-available` 4.0.0 and `postgres` 4.2.0. Polaris itself, its values and its catalogs are unchanged.
+
+**HA metastore (`postgresHA.enabled: true`)** upgrades in place: same data, credentials and endpoint, and the members restart one after another, so writes pause briefly while the leader changes. The members and etcd then accept connections only from this release's own database workloads, so anything else that connected to a member (`replica-N.RELEASE_NAME-postgres-ha…:5432`) or to etcd directly stops working: point it at `RELEASE_NAME-postgres-ha-proxy.GVC_NAME.cpln.local:5432` before you upgrade. Polaris and its bootstrap workload already connect through that endpoint. Changes through Patroni's REST API on port 8008 now need user `patroni` and the database `password`: use `patronictl`, as in [Rotating the database password in HA mode](#rotating-the-metastore-password). A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+
+**Single-instance metastore (the default)** with backups on: backups keep working with the credential you have. The backup job no longer needs delete or list, so you can tighten it: on AWS, replace the policy named in `postgres.backup.aws.policyName` with the write-and-read policy in the [postgres README](https://github.com/controlplane-com/templates/blob/main/postgres/versions/4.2.0/README.md#aws-s3); on MinIO, put a write-and-read user's keys in a NEW secret and set `postgres.backup.minio.credentialsSecretName` to it; on GCS nothing (the chart now grants Storage Object Creator and Viewer instead of Storage Object Admin). If your values set `postgres.backup.image`, use `postgres-backup:19.2.0` or later, which verifies each upload.
+
+# Replaces the root principal's secret; the old one stops working at once. The response holds the new clientSecret.
+curl -s -X POST "$POLARIS_URL/api/management/v1/principals/root/reset" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+```
+
+The path names the principal, which is always `root` whatever your `CLIENT_ID` is; the reset keeps the client ID and replaces only the secret. Put the new `clientSecret` in the `CLIENT_SECRET` key of your root credentials secret (`cpln secret edit my-polaris-root-credentials`), and run `cpln workload force-redeployment` on every workload that reads it, such as your Trino coordinator and workers. The bootstrap workload does not need it: bootstrap never changes an existing realm.
+
+Client secrets may now contain commas.
+
 ### Rotating the Metastore Password
 
 A running workload keeps the credential values it started with, and PostgreSQL reads the secret only when its data is first initialized, so editing the secret alone does not change the database password. Change one key and keep the others with export, edit, apply:
@@ -776,27 +841,28 @@ cpln secret reveal SECRET_NAME -o yaml
 cpln workload force-redeployment RELEASE_NAME-polaris --gvc GVC_NAME
 ```
 
-**HA mode** needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
+**HA mode** needs its own order. The replication role `repl` shares the password, and a member that restarts with the old password can be promoted to leader, which splits the cluster. Move the leader to member `-0` first, so it restarts last, after every other member already has the new password. `pgx` runs a command in one member, and `pctl` runs `patronictl` there, which reads the REST API credentials from the member's own configuration (`LOCATION` is your GVC's location, `DB_USERNAME` the secret's `username`):
 
 ```bash
 pgx() { cpln workload exec RELEASE_NAME-postgres-ha --gvc GVC_NAME --location LOCATION \
   --container patroni-postgres --replica "RELEASE_NAME-postgres-ha-$1" -- "${@:2}"; }
-# 1. Find the leader ("role": "leader"); the other two must be "streaming" on the same "timeline"
-pgx 0 curl -s localhost:8008/cluster
+pctl() { pgx "$1" patronictl -c /tmp/patroni_config.yml "${@:2}"; }
+# 1. Find the Leader; the other two must be "streaming" on the same TL (timeline)
+pctl 0 list
 # 2. If the leader is not RELEASE_NAME-postgres-ha-0, move it there (N = current leader), then repeat step 1
-pgx 0 curl -s -XPOST -d '{"leader":"RELEASE_NAME-postgres-ha-N","candidate":"RELEASE_NAME-postgres-ha-0"}' localhost:8008/switchover
+pctl 0 switchover --leader RELEASE_NAME-postgres-ha-N --candidate RELEASE_NAME-postgres-ha-0 --force
 # 3. Back to back: change BOTH roles on -0, put the same password in the secret (export, edit, apply above), restart the members
 pgx 0 psql -h 127.0.0.1 -d postgres -c "ALTER ROLE DB_USERNAME PASSWORD 'NEW_PASSWORD'; ALTER ROLE repl PASSWORD 'NEW_PASSWORD';"
 cpln workload force-redeployment RELEASE_NAME-postgres-ha --gvc GVC_NAME
 # 4. Once the members are back, confirm one leader and two "streaming" replicas on one timeline (repeat step 1)
 # 5. Optional: remove the install-time password Patroni keeps in its cluster config
-pgx 0 curl -s -XPATCH -d '{"postgresql":{"authentication":null}}' localhost:8008/config
+pctl 0 edit-config --force -s postgresql.authentication=null
 ```
 
 Then force-redeploy `RELEASE_NAME-polaris`, which keeps the old password until it restarts. The app cannot open new database connections from the `ALTER ROLE` until its own redeploy finishes, so rotate in a quiet window. If a member stays `starting`, or `running` without `streaming`, re-copy it from the leader. This copies the whole database, so it costs network traffic in proportion to its size:
 
 ```bash
-pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
+pctl N reinit RELEASE_NAME RELEASE_NAME-postgres-ha-N --force
 ```
 
 ### Scaling and Availability
@@ -817,13 +883,6 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
     **Cause:** A prerequisite secret named by `tokenSigningKey.secretName`, `rootCredentials.secretName`, the metastore `config.credentialsSecretName` or `storage.credentialsSecretName` does not exist. A missing metastore secret also holds `RELEASE_NAME-postgres` (or `RELEASE_NAME-postgres-ha`).
 
     **Fix:** Read `status.versions[].message` with `cpln workload get-deployments RELEASE_NAME-polaris --gvc GVC_NAME -o yaml`, create the secret it names as shown in [Prerequisites](#prerequisites), then wait several minutes or force a redeployment.
-  </Accordion>
-  <Accordion title="Bootstrap logs that CLIENT_ID or CLIENT_SECRET may not contain a comma">
-    **Symptom:** `RELEASE_NAME-polaris-bootstrap` restarts repeatedly, logging `FATAL: neither CLIENT_ID nor CLIENT_SECRET may contain a comma`.
-
-    **Cause:** The admin tool takes the realm, client ID and client secret as one comma-separated argument.
-
-    **Fix:** Recreate the root credentials secret without commas, for example with `openssl rand -hex 24` as in [Prerequisites](#prerequisites), then force a redeployment of `RELEASE_NAME-polaris-bootstrap`.
   </Accordion>
   <Accordion title="Install fails with enable exactly one metastore">
     **Symptom:** Render fails with `polaris: enable exactly one metastore`.
@@ -865,11 +924,11 @@ pgx N curl -s -XPOST -d '{"force": true}' localhost:8008/reinitialize
 
 ## Important Notes
 
-- **Upgrading a 1.x release with the single-instance metastore needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched); moving the data to PostgreSQL 19 is a dump and restore into a new release. An HA metastore keeps PostgreSQL 17 with no action. See [Upgrading from 1.x](#upgrading-from-1-x).
+- **Upgrading a 1.x release with the single-instance metastore needs `postgres.image: postgres:18`** in your values on that and every later upgrade, or the database refuses to start (data untouched). Turning on `postgres.majorUpgrade.enabled` for one upgrade moves the data to PostgreSQL 19 in place; the alternative is a copy into a new release. An HA metastore keeps PostgreSQL 17 with no action. See [Upgrading from 1.x](#upgrading-from-1-x).
 - **Create all three prerequisite secrets before installing**, or the workloads wedge silently waiting on a secret that does not exist; `status.versions[].message` in `cpln workload get-deployments RELEASE_NAME-polaris --gvc GVC_NAME -o yaml` names it.
 - **Editing the metastore credentials secret does not change the database password** — run `ALTER ROLE` first, then force-redeploy Polaris; in HA mode move the leader first ([Rotating the Metastore Password](#rotating-the-metastore-password)).
 - **`realm` is permanent.** Renaming it hides every existing catalog behind a new, empty realm.
-- **Root credentials are write-once.** Rotate by creating a new principal through the management API.
+- **Root credentials are write-once.** Changing the secret does not change the root principal; rotate with the `reset` call in [Upgrading from 2.1.0 or earlier](#upgrading-from-2-1-0-or-earlier), then save the new value in the secret.
 - **Rotating the token signing key invalidates every outstanding token.** Clients must request a new one.
 - **No credential vending.** Polaris and each query engine hold their own object-storage credentials; keep `iceberg.rest-catalog.vended-credentials-enabled=false` in Trino.
 - **Polaris does not migrate its own database schema.** Treat a future Polaris version change as an explicit schema step, not something startup handles.

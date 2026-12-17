@@ -1,18 +1,18 @@
 ---
 title: Uptime Kuma
 icon: /template-catalog/templates/icons/uptime-kuma.png
-description: Deploy Uptime Kuma on Control Plane using the Template Catalog. A single-instance, self-hosted uptime monitor with HTTP, TCP, DNS and ping checks, 90+ notification providers and public status pages, private by default and deployed into an existing GVC. No secrets needed.
-keywords: ['pingdom alternative', 'uptimerobot alternative', 'statuspage alternative', 'better stack alternative', 'synthetic monitoring', 'health checks', 'heartbeat', 'alerting', 'slack alerts', 'webhook', 'icmp', 'sqlite', 'status page', 'port forward', 'uptime kuma template']
+description: Deploy Uptime Kuma on Control Plane using the Template Catalog. A single-instance, self-hosted uptime monitor with HTTP, TCP, DNS and ping checks, 90+ notification providers and public status pages, deployed into an existing GVC. Needs an admin secret first; optional custom domain.
+keywords: ['pingdom alternative', 'uptimerobot alternative', 'statuspage alternative', 'better stack alternative', 'synthetic monitoring', 'health checks', 'heartbeat', 'alerting', 'slack alerts', 'webhook', 'icmp', 'sqlite', 'status page', 'custom domain', 'uptime kuma template']
 ---
 
 ## Overview
 
 Uptime Kuma is a self-hosted, MIT-licensed uptime monitoring tool: outside-in HTTP(s), TCP, DNS and ping checks against your apps and third-party dependencies, alerts through 90+ notification providers, and public status pages. This template deploys a single Uptime Kuma instance with its SQLite database on a persistent volume, serving the dashboard, monitoring engine and status pages on port `3001`.
 
-Uptime Kuma has no way to preset an admin credential. The admin account belongs to whoever first opens the setup wizard, so the dashboard ships closed to the internet and you claim the account over a tunnel before publishing anything (see [First Run](#first-run)).
+The admin account is created from a dictionary secret you provide before install, so no first visitor can claim it: the instance serves no traffic until the admin account exists. The dashboard and status pages are served on the canonical `*.cpln.app` endpoint and, optionally, on your own domain.
 
 <Note>
-This template does not create a GVC. It deploys into an existing GVC that you already have.
+This template deploys into an existing GVC that you already have. It does not create or manage a GVC.
 </Note>
 
 ### What Gets Created
@@ -20,22 +20,45 @@ This template does not create a GVC. It deploys into an existing GVC that you al
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
 | Workload | `RELEASE_NAME-uptime-kuma` | Dashboard, monitoring engine and status pages on port `3001` (stateful, 1 replica) | — |
-| Volume Set | `RELEASE_NAME-uptime-kuma-data` | 10 GiB `ext4` volume at `/app/data` holding the SQLite database, uploads and generated keys; a final snapshot is kept for 7 days on delete | — |
-| Identity | `RELEASE_NAME-uptime-kuma-identity` | Identity bound to the workload, with no grants | — |
+| Volume Set | `RELEASE_NAME-uptime-kuma-data` | 10 GiB `ext4` volume at `/app/data` holding the SQLite database, uploads and generated keys; daily snapshots kept for 7 days, plus a final snapshot on delete | — |
+| Identity | `RELEASE_NAME-uptime-kuma-identity` | Identity bound to the workload | — |
+| Policy | `RELEASE_NAME-uptime-kuma-policy` | Grants the identity `reveal` on exactly your admin secret | — |
+| Domain | `CUSTOM_DOMAIN` | Control Plane domain routing your hostname to the workload on port `443` | `customDomain` set |
 
-The chart creates no secrets and no policies.
+The chart creates no secrets; the admin secret is yours.
 
 ## Prerequisites
 
-None for a default install.
+<Steps>
+  <Step title="Create the admin secret">
+    A dictionary secret with the keys `username` and `password` must exist before a fresh install. Use a password of at least 8 characters that mixes letters and digits; Uptime Kuma refuses weaker ones.
+
+    ```bash
+    cpln secret create-dictionary --name my-uptime-kuma-admin \
+      --entry username=admin \
+      --entry password="$(openssl rand -hex 16)"
+    ```
+
+    Set `admin.secretName` to this name if you use another one. Read the password back with `cpln secret reveal my-uptime-kuma-admin`.
+  </Step>
+  <Step title="Custom domain (optional)">
+    To serve the instance on your own hostname, register the domain with Control Plane and add a CNAME before you install. See [Custom Domain](#custom-domain).
+  </Step>
+</Steps>
+
+<Warning>
+If the admin secret is missing, the install reports success and the instance stays unavailable: it serves no traffic until an admin account exists. The workload logs name the secret it is waiting for (`cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-uptime-kuma"}'`), and `status.versions[].message` of `cpln workload get-deployments RELEASE_NAME-uptime-kuma --gvc GVC_NAME -o yaml` shows the state. After the secret exists, the instance starts serving on its own within a few minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-uptime-kuma --gvc GVC_NAME`.
+</Warning>
+
+The secret is read only to create the account, and only while the instance has no admin. Change the password later in Uptime Kuma (Settings, Security).
 
 ## Installation
 
-Install the template into an existing GVC. No `--set` values are required:
+Install the template into an existing GVC. With the default secret name no `--set` values are required; pass `--set admin.secretName=NAME` if your secret has another name:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/uptime-kuma \
-  --version 1.3.0 --gvc GVC_NAME
+  --version 1.6.0 --gvc GVC_NAME
 ```
 
 To install using another method, follow the instructions for your preferred tool:
@@ -67,8 +90,10 @@ To install using another method, follow the instructions for your preferred tool
 ### Image
 
 ```yaml
-image: louislam/uptime-kuma:2.5.8
+image: louislam/uptime-kuma:2.5.13
 ```
+
+Image tags in the 1.x line and in 2.x below 2.5.8 are refused at render. Floating tags, digests and other registries pass.
 
 ### Resources and Storage
 
@@ -81,20 +106,33 @@ resources:
 
 volumeset:
   capacity: 10 # GiB (minimum 10) — SQLite database, uploads, and generated keys
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
 
 - `resources.maxCpu` / `resources.maxMemory` — the CPU and memory limit for the Uptime Kuma container.
 - `resources.minCpu` / `resources.minMemory` — the CPU and memory reservation.
 - `volumeset.capacity` — initial volume size in GiB. Values below 10 are refused at render.
+- `volumeset.snapshots.schedule` — a 5-field cron in UTC with a single fixed minute. Snapshots are taken at most hourly; a more frequent schedule is refused at render. Set `""` to turn scheduled snapshots off.
+- `volumeset.snapshots.retentionDuration` — how long each snapshot is kept. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule.
+
+### Admin Account
+
+```yaml
+admin:
+  secretName: my-uptime-kuma-admin  # dictionary secret with `username` and `password`; must exist before a fresh install
+```
+
+- `admin.secretName` — the dictionary secret the admin account is created from, on first start. An instance that already has an admin never reads it, so editing the secret or pointing this key at another secret changes nothing afterwards.
 
 ### Access
 
 ```yaml
 publicAccess:
-  # Uptime Kuma has no configurable credential: the admin account is claimed by
-  # whoever first reaches the setup wizard. Create it over `cpln port-forward`,
-  # THEN set this true. See Connecting in the README.
-  enabled: false # dashboard + public status pages on the canonical *.cpln.app HTTPS endpoint
+  enabled: true # dashboard + public status pages on the canonical *.cpln.app HTTPS endpoint
+
+customDomain: "" # bare hostname (e.g. status.example.com) also serving the dashboard and status pages; needs publicAccess and a CNAME (see README); "" = off
 
 internalAccess: # internal firewall scope (in-GVC callers, e.g. status-page consumers)
   type: same-gvc # options: none, same-gvc, same-org, workload-list
@@ -103,7 +141,8 @@ internalAccess: # internal firewall scope (in-GVC callers, e.g. status-page cons
   #   - //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
 
-- `publicAccess.enabled` — when `true`, the workload's external inbound firewall opens to `0.0.0.0/0` and the dashboard and status pages are served on the canonical `*.cpln.app` HTTPS endpoint. The dashboard is then protected by Uptime Kuma's own login; status pages are public by design. Turn it on only after the admin account exists.
+- `publicAccess.enabled` — when `true` (the default), the workload's external inbound firewall opens to `0.0.0.0/0` and the dashboard and status pages are served on the canonical `*.cpln.app` HTTPS endpoint. The dashboard is protected by Uptime Kuma's own login; status pages are public by design. With `false`, reach the dashboard with `cpln port-forward`.
+- `customDomain` — a bare hostname that also serves the dashboard and status pages. Requires `publicAccess.enabled: true`. See [Custom Domain](#custom-domain).
 - `internalAccess.type` — which workloads inside Control Plane may reach Uptime Kuma.
 - `internalAccess.workloads` — list of workload links, used only when `type` is `workload-list`.
 
@@ -118,58 +157,41 @@ An access change takes up to a few minutes to take effect. Re-check before concl
 
 The database type is fixed to SQLite and the workload is fixed at one replica; neither is a value.
 
+### Custom Domain
+
+`customDomain` serves the dashboard and every status page on your own hostname as well as on the `*.cpln.app` endpoint; the platform issues and renews the TLS certificate. Before you install, or upgrade with it set:
+
+1. [Register the domain](https://docs.controlplane.com/guides/configure-domain) with Control Plane. Skip this when its apex domain is already verified in your org.
+2. Add a `CNAME` from the hostname to `GVC_ALIAS.cpln.app`. `cpln gvc get GVC_NAME -o yaml` shows the GVC alias.
+3. Set `customDomain` to the bare hostname, for example `--set customDomain=status.example.com`. The domain is usually ready within a few minutes:
+
+```bash
+cpln domain get status.example.com -o yaml
+```
+
+Uptime Kuma's own per-status-page "Domain Names" setting is separate, and the chart does not set it up. After the domain works, set it as the Primary Base URL in Settings, General so notification links point at it.
+
 ## Connecting
 
 | What | Address | Notes |
 |------|---------|-------|
-| Dashboard, private (default) | `cpln port-forward RELEASE_NAME-uptime-kuma 3001:3001 --gvc GVC_NAME`, then `http://localhost:3001` | Works while the workload is closed to the internet. Use it to complete [First Run](#first-run). |
-| Dashboard, public | `https://CANONICAL_ENDPOINT` | Only when `publicAccess.enabled` is `true`. Read it from `status.canonicalEndpoint` in `cpln workload get RELEASE_NAME-uptime-kuma --gvc GVC_NAME -o yaml`. |
-| Status pages | `https://CANONICAL_ENDPOINT/status/` followed by the status page slug | Public, no login required. Only when `publicAccess.enabled` is `true`. |
+| Dashboard | `https://CANONICAL_ENDPOINT`, or `https://CUSTOM_DOMAIN` | Read the canonical endpoint from `status.canonicalEndpoint` in `cpln workload get RELEASE_NAME-uptime-kuma --gvc GVC_NAME -o yaml`. Requires `publicAccess.enabled: true`. |
+| Dashboard, private | `cpln port-forward RELEASE_NAME-uptime-kuma 3001:3001 --gvc GVC_NAME`, then `http://localhost:3001` | For `publicAccess.enabled: false`. |
+| Status pages | `https://CANONICAL_ENDPOINT/status/` followed by the status page slug (or the same path on `CUSTOM_DOMAIN`) | Public, no login required. |
 | From other workloads | `http://RELEASE_NAME-uptime-kuma.GVC_NAME.cpln.local:3001` | Subject to `internalAccess.type`. |
-| Login | The admin account you create in the setup wizard | There is no credential secret; see [First Run](#first-run). |
+| Login | `username` and `password` from your admin secret | Change the password later in the app. |
 
-Verify the server is answering through the tunnel:
-
-```bash
-cpln port-forward RELEASE_NAME-uptime-kuma 3001:3001 --gvc GVC_NAME
-```
+Verify the server is answering:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3001/
+curl -s -o /dev/null -w '%{http_code}\n' https://CANONICAL_ENDPOINT/
 ```
 
-A `302` means Uptime Kuma is serving and redirecting to its setup or login page; the bundled health check treats exactly this response as healthy.
+A `302` means Uptime Kuma is serving and redirecting to its login page; the bundled health check treats exactly this response as healthy.
 
 ### First Run
 
-Claim the admin account over a tunnel before anything is published. The chart preselects SQLite, so the setup wizard asks only for an admin username and password.
-
-<Steps>
-  <Step title="Install with public access off">
-    Keep the shipped `publicAccess.enabled: false`. Wait for the workload to report ready:
-
-    ```bash
-    cpln workload get-deployments RELEASE_NAME-uptime-kuma --gvc GVC_NAME -o yaml
-    ```
-  </Step>
-  <Step title="Tunnel to the private dashboard">
-    ```bash
-    cpln port-forward RELEASE_NAME-uptime-kuma 3001:3001 --gvc GVC_NAME
-    ```
-  </Step>
-  <Step title="Create the admin account">
-    Open `http://localhost:3001`. You are redirected to the setup wizard; choose an admin username and a strong password. Once one account exists, the wizard is permanently disabled.
-  </Step>
-  <Step title="Publish it only if you need to">
-    Public status pages and outside access to the dashboard need `publicAccess.enabled: true`. Run a Helm upgrade with it on, then allow a few minutes for the firewall change to take effect before testing the canonical endpoint:
-
-    ```bash
-    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/uptime-kuma \
-      --version 1.3.0 --gvc GVC_NAME \
-      --set publicAccess.enabled=true
-    ```
-  </Step>
-</Steps>
+Open the dashboard and sign in with the `username` and `password` from your admin secret. There is no setup wizard to complete. The instance serves nothing until the admin account has been created from the secret, so no one else can claim it first.
 
 ### Monitors and Status Pages
 
@@ -185,11 +207,13 @@ The dashboard receives live updates over a WebSocket connection to the same addr
 
 ### Backing Up
 
-There is no scheduled-backup feature, and the volume set takes no scheduled snapshots; the only automatic snapshot is the final one taken when the volume set is deleted, kept for 7 days. Take a manual snapshot of the data volume before a risky change:
+The data volume is snapshotted daily at 03:00 UTC and each snapshot is kept for 7 days (`volumeset.snapshots`). A final snapshot is also taken when the volume set is deleted. There are no cloud backups. Take an extra snapshot of the data volume before a risky change:
 
 ```bash
 cpln volumeset snapshot create RELEASE_NAME-uptime-kuma-data --gvc GVC_NAME --snapshot-name NAME
 ```
+
+List snapshots and check that the new one shows `Completed`:
 
 ```bash
 cpln volumeset snapshot get RELEASE_NAME-uptime-kuma-data --gvc GVC_NAME
@@ -197,17 +221,21 @@ cpln volumeset snapshot get RELEASE_NAME-uptime-kuma-data --gvc GVC_NAME
 
 ### Restoring a Backup
 
-Restoring the data volume from a volume set snapshot has not been verified on this template, and there is no documented restore procedure for it. Treat snapshots as a safety net rather than a tested recovery path.
+Restore the data volume from a snapshot. The workload restarts by itself onto the restored volume, and any data written after the snapshot is gone:
+
+```bash
+cpln volumeset snapshot restore RELEASE_NAME-uptime-kuma-data --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME --location LOCATION --volume-index 0
+```
 
 ### Resetting the Admin Password
 
-Uptime Kuma ships an upstream password-reset tool that prompts for the new password. Open an interactive shell in the container:
+Uptime Kuma ships an upstream password-reset tool that prompts for the new password. Run it in the container with an interactive terminal, then enter the new password twice:
 
 ```bash
-cpln workload connect RELEASE_NAME-uptime-kuma --gvc GVC_NAME
+cpln workload exec RELEASE_NAME-uptime-kuma --gvc GVC_NAME --container uptime-kuma --stdin --tty -- npm run reset-password
 ```
 
-Then, from the app directory, run `npm run reset-password` and enter the new password twice. The tool also signs out every existing session. This path follows upstream's documentation and has not been verified on this template.
+The tool prompts for input, so keep `--stdin --tty`.
 
 ### Upgrading From 1.0.0
 
@@ -228,11 +256,11 @@ Error: execution error at (uptime-kuma/templates/workload.yaml:1:4): uptime-kuma
 
 ### Upgrading From 1.1.0 or Earlier
 
-Version 1.2.0 changed the default of `publicAccess.enabled` from `true` to `false`. If your install relied on the old default and you upgrade without setting it, the dashboard and status pages are closed to the internet. To keep them public, set it explicitly:
+Version 1.2.0 changed the default of `publicAccess.enabled` from `true` to `false`, and 1.6.0 changed it back to `true`. Upgrading from 1.1.0 or earlier straight to 1.6.0 therefore keeps the dashboard public. To state it explicitly:
 
 ```bash
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/uptime-kuma \
-  --version 1.3.0 --gvc GVC_NAME \
+  --version 1.6.0 --gvc GVC_NAME \
   --set publicAccess.enabled=true
 ```
 
@@ -240,10 +268,26 @@ Your monitors, status pages and admin account live on the volume set and are una
 
 ### Upgrading From 1.2.0
 
-Version 1.3.0 moves the image to Uptime Kuma 2.5.8, which migrates the SQLite database on its first start. Rolling back to the previous image afterwards is not supported, so snapshot the volume set first (see [Backing Up](#backing-up)) and wait until the snapshot shows `Completed` in the snapshot listing.
+Version 1.3.0 moved the image to Uptime Kuma 2.5.x, which migrates the SQLite database on its first start. Rolling back to the previous image afterwards is not supported, so snapshot the volume set first (see [Backing Up](#backing-up)) and wait until the snapshot shows `Completed` in the snapshot listing.
 
-- **Image pins.** Values that pin an `image` older than 2.5.8 are refused at render; set `image: louislam/uptime-kuma:2.5.8` or remove `image` from your values.
+- **Image pins.** Values that pin an `image` older than 2.5.8 are refused at render; set `image: louislam/uptime-kuma:2.5.13` or remove `image` from your values.
 - **TCP Port monitors** that checked TLS or STARTTLS become plain TCP checks.
+
+### Upgrading From 1.3.0 or Earlier
+
+Version 1.4.0 added daily volume snapshots (`volumeset.snapshots.schedule`, kept 7 days). An upgrade from 1.3.0 or earlier turns them on. Set `volumeset.snapshots.schedule: ""` to keep them off.
+
+### Upgrading From 1.4.0
+
+Version 1.5.0 moves the image from Uptime Kuma 2.5.8 to 2.5.13, which includes security fixes and needs no database migration. If your values pin `image`, set it to `louislam/uptime-kuma:2.5.13`, or the upgrade keeps running the pinned tag.
+
+### Upgrading From 1.5.0 or Earlier
+
+Version 1.6.0 creates the admin account from a prerequisite secret and makes `publicAccess.enabled` default to `true` again.
+
+- **Public access.** A CLI upgrade whose values omit `publicAccess` makes the dashboard and status pages public, behind the login. Pass `--set publicAccess.enabled=false` to stay private.
+- **Existing admin.** Your existing admin account is kept and still guards the dashboard. The admin secret is not needed: it is read only while the instance has no admin account.
+- **Setup never finished.** If you never completed the old setup page, create the admin secret first (see [Prerequisites](#prerequisites)); the upgrade then creates the account from it.
 
 ### Scaling and Availability
 
@@ -253,18 +297,25 @@ This template is single-instance. Upstream Uptime Kuma supports no clustering, a
 
 <AccordionGroup>
   <Accordion title="The canonical endpoint does not respond">
-    **Symptom:** The `*.cpln.app` endpoint refuses requests, while the dashboard works through `cpln port-forward`.
+    **Symptom:** The `*.cpln.app` endpoint refuses requests or returns an error on a fresh install.
 
-    **Cause:** `publicAccess.enabled` is `false` (the default since 1.2.0), so the external inbound firewall is closed.
+    **Cause:** Either the admin secret is missing or misnamed (the instance serves nothing until an admin exists), or `publicAccess.enabled` is `false` and the external firewall is closed.
 
-    **Fix:** Complete [First Run](#first-run) first, then run a Helm upgrade with `--set publicAccess.enabled=true` and allow a few minutes for the change to take effect.
+    **Fix:** Check the logs with `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-uptime-kuma"}'`; they name the secret the instance is waiting for. Create it with the `username` and `password` keys, or set `admin.secretName` to its name. If `publicAccess.enabled` is `false`, upgrade with it `true` and allow a few minutes for the firewall change.
   </Accordion>
-  <Accordion title="The setup wizard is gone and you never created an account">
-    **Symptom:** Opening the dashboard on a fresh install shows a login page instead of the setup wizard.
+  <Accordion title="The admin password is refused as too weak">
+    **Symptom:** The instance never becomes available and the logs say the admin password was refused.
 
-    **Cause:** Someone else reached the wizard first and claimed the admin account. This can only happen while the dashboard is reachable by others.
+    **Cause:** Uptime Kuma rejects weak passwords when creating the account.
 
-    **Fix:** Uninstall and reinstall to start a fresh instance (this deletes the volume set), and complete [First Run](#first-run) over the tunnel before publishing again.
+    **Fix:** Use at least 8 characters mixing letters and digits in the secret, then run `cpln workload force-redeployment RELEASE_NAME-uptime-kuma --gvc GVC_NAME`.
+  </Accordion>
+  <Accordion title="The custom domain does not work">
+    **Symptom:** `customDomain` is set but the hostname does not load.
+
+    **Cause:** The domain is not yet ready: its apex is not verified in your org, or the CNAME to `GVC_ALIAS.cpln.app` is missing.
+
+    **Fix:** Check `cpln domain get CUSTOM_DOMAIN -o yaml`, complete the steps in [Custom Domain](#custom-domain), and confirm `publicAccess.enabled` is `true`.
   </Accordion>
   <Accordion title="The dashboard loads but stays blank or never updates">
     **Symptom:** The page shell loads, but monitors never appear or never refresh. Status pages still work.
@@ -291,12 +342,14 @@ This template is single-instance. Upstream Uptime Kuma supports no clustering, a
 
 ## Important Notes
 
-- **Create the admin account over the tunnel before enabling public access** — until an account exists, anyone who can reach the dashboard can claim it.
-- **Upgrading from 1.1.0 or earlier closes public access unless you set `publicAccess.enabled: true`** — see [Upgrading From 1.1.0 or Earlier](#upgrading-from-1-1-0-or-earlier).
+- **The admin secret is used once.** It creates the account on first start; an instance that already has an admin never reads it, so editing the secret or pointing `admin.secretName` at another one changes nothing.
+- **Public access is on by default** — the dashboard is behind the admin login, and status pages are public by design. Set `publicAccess.enabled: false` for a private instance.
+- **A CLI upgrade from 1.5.0 or earlier that omits `publicAccess` makes the instance public** — see [Upgrading From 1.5.0 or Earlier](#upgrading-from-1-5-0-or-earlier).
+- **Snapshot the volume set before upgrading from 1.2.0 or earlier** — the first start on Uptime Kuma 2.5.x migrates the database and cannot be rolled back; see [Upgrading From 1.2.0](#upgrading-from-1-2-0).
 - **TCP Port monitors report a closed or unreachable external port as UP** — watch external services with HTTP(s), keyword or DNS monitors instead; HTTP monitors do report a dead port as DOWN.
 - **Single instance only** — there is no failover; a restart is a brief monitoring gap.
-- **All data lives on the volume set.** `cpln helm uninstall` deletes it, and a reinstall starts a fresh instance with a new setup wizard; the final snapshot is kept for 7 days.
-- **There are no cloud backups in this template** — take a manual volume set snapshot before risky changes.
+- **All data lives on the volume set.** `cpln helm uninstall` deletes it, and a reinstall starts a fresh instance whose admin account is created from the admin secret again; its final snapshot is kept for 7 days.
+- **There are no cloud backups in this template** — durability is the volume plus its daily snapshots; take a manual snapshot before risky changes.
 
 ## External References
 
