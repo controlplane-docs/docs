@@ -139,7 +139,7 @@ Install from the marketplace registry, naming the location your GVC has and the 
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/airflow \
-  --version 2.1.0 --gvc GVC_NAME \
+  --version 2.3.0 --gvc GVC_NAME \
   --set location=aws-us-east-1 \
   --set airflow.auth.secretName=AIRFLOW_AUTH_SECRET_NAME \
   --set postgres.config.credentialsSecretName=my-airflow-db-credentials
@@ -196,7 +196,10 @@ postgres:
     # RELEASE-airflow-config) — see `Upgrading from 2.0.0` in the README.
     credentialsSecretName: my-airflow-db-credentials
   volumeset:
-    capacity: 10 # initial capacity in GiB (minimum is 10)
+    capacity: 10                    # GiB, minimum 10
+    snapshots:
+      schedule: "0 3 * * *"         # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+      retentionDuration: 7d         # how long each snapshot is kept
 ```
 
 The metadata database credentials come from your prerequisite dictionary secret (see [Prerequisites](#prerequisites)), named by `postgres.config.credentialsSecretName`. PostgreSQL reads them only when the data directory is first initialized, so editing the secret afterwards does not change the database password — see [Rotating the Database Password](#rotating-the-database-password).
@@ -210,20 +213,25 @@ redis:
     cpu: 250m
     memory: 512Mi
   volumeset:
-    capacity: 10 # initial capacity in GiB (minimum is 10)
+    capacity: 10                    # GiB, minimum 10
+    snapshots:
+      schedule: ""                  # volume snapshots; off by default; at most hourly, e.g. "0 3 * * *"
+      retentionDuration: 7d         # how long each snapshot is kept
 ```
+
+The broker volume holds only queued task messages, so scheduled snapshots are off by default: a restored broker snapshot would replay out-of-date tasks. A schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting a volume set (uninstall) takes a final snapshot whatever the schedule.
 
 ### Airflow
 
 ```yaml
 airflow:
   webserver:
-    image: apache/airflow:3.0.3
+    image: apache/airflow:3.4.1
     resources:
       cpu: 2000m
       memory: 3Gi
   celeryWorker:
-    image: controlplanecorporation/celery:v1
+    image: apache/airflow:3.4.1 # keep the same Airflow version as the webserver
     replicas: 1 # fixed worker count; ignored when keda.enabled is true
     resources:
       cpu: 256m
@@ -238,8 +246,8 @@ airflow:
     username: admin # its password is `adminPassword` in the secret above
 
   scheduler:
-    dagDirListInterval: 10 # how often to rescan the DAG folder (seconds)
-    minFileProcessInterval: 10 # minimum interval between processing a DAG file (seconds)
+    dagDirListInterval: 10 # how often the DAG processor rescans the DAG folder (seconds)
+    minFileProcessInterval: 30 # how often the DAG processor re-parses each DAG file (seconds)
 
   celery:
     workerConcurrency: 1 # tasks each worker runs concurrently
@@ -385,7 +393,7 @@ With `gitSync.enabled: true`, commit DAGs to the configured repository and branc
 
 ### Backing Up
 
-The chart schedules no backups and no volume set snapshots. The metadata database — every Connection, Variable, DAG run and task history — is the one thing to back up; the broker is transient and DAGs live in your repository or on the shared volume. Two options:
+The metadata database volume is snapshotted daily at 03:00 UTC and kept for 7 days (`postgres.volumeset.snapshots`). The metadata database — every Connection, Variable, DAG run and task history — is the one thing to back up; the broker is transient and DAGs live in your repository or on the shared volume. Beyond the daily snapshots, you have two options for an on-demand copy:
 
 Take a snapshot of the database volume set:
 
@@ -613,12 +621,21 @@ cpln secret create-dictionary --name RELEASE_NAME-airflow-db \
 
 The upgrade restarts PostgreSQL, the webserver and the workers (they now read the new secret), so Airflow is briefly unavailable. The new version of a workload can also wait for several minutes, with `get-deployments` reporting that it is not allowed to reveal the secret, while access to the new secret propagates; the previous version keeps running meanwhile, and it clears by itself (or wait a few minutes, then `cpln workload force-redeployment` the waiting workload).
 
+### Upgrading from 2.2.0
+
+Version 2.3.0 moves Airflow from 3.0.3 to 3.4.1. The values carry over unchanged; check these before you upgrade:
+
+- **The metadata database is migrated on the first start.** The webserver runs `airflow db migrate` before it starts the scheduler, and the upgrade also restarts PostgreSQL, so Airflow is unavailable for a few minutes. There is no way back to 2.2.0 on the migrated database: take a snapshot of the PostgreSQL volume set first and restore it if you need to roll back (see [Backing Up](#backing-up)).
+- **The workers run the official `apache/airflow` image.** Until 2.2.0 they ran a separate image pinned at Airflow 3.0.3. If your values set `airflow.celeryWorker.image`, set it to the same image as `airflow.webserver.image`; if you build your own image, build it from `apache/airflow:3.4.1` and use it for both.
+- **The image runs Python 3.13 on Debian 13** (3.0.3 ran Python 3.12 on Debian 12). Re-check DAGs that depend on packages installed into your own image.
+- **`airflow.scheduler.minFileProcessInterval` now takes effect.** Earlier versions passed it under a name Airflow no longer reads, so each DAG file was re-parsed every 30 seconds whatever the value. The default is now 30, which keeps that parsing load; a value you set yourself now changes it.
+
 ### Scaling and Availability
 
 - **Workers scale; the webserver does not.** Raise `airflow.celeryWorker.replicas` for a fixed pool, or enable KEDA to scale on queue length (see [KEDA Autoscaling](#keda-autoscaling)). The webserver, database and broker are each a single replica on a single volume.
 - **Single location by construction.** The shared Airflow home provisions one volume per location, so a second location would be a second, disconnected set of DAGs and logs. Run a separate release per location if you need Airflow in two places.
 - **The first Helm upgrade after an install can restart the bundled database and the webserver even when nothing changed.** Expect a brief interruption of the UI; later upgrades with unchanged values are clean.
-- **A wide simultaneous fan-out can fail tasks without starting them.** The Celery executor's Redis transport in this worker image has an upstream race when many tasks are dispatched at the same instant; the affected tasks are marked failed with no hostname, no start time and an empty log. Stagger task submission rather than fanning out wide at once.
+- **A wide simultaneous fan-out can fail tasks without starting them.** The Celery executor's Redis transport has an upstream race when many tasks are dispatched at the same instant; the affected tasks are marked failed with no hostname, no start time and an empty log. Stagger task submission rather than fanning out wide at once.
 
 ### Troubleshooting
 
@@ -700,6 +717,7 @@ The upgrade restarts PostgreSQL, the webserver and the workers (they now read th
 
 ## Important Notes
 
+- **Upgrading from 2.1.0 or earlier turns on daily snapshots of the metadata database volume, and uninstalling takes a final snapshot of the database and broker volumes.** Set `postgres.volumeset.snapshots.schedule: ""` to keep scheduled ones off.
 - **Create the auth and database credentials secrets before installing.** Without either the deployment wedges with no log output; `cpln workload get-deployments` is the one place the missing secret is named.
 - **The Fernet key can never be rotated.** Generate it once, keep it, and back it up with the auth secret.
 - **Never run a plain `helm upgrade` on a 1.x release onto 2.0.0** — it deletes the GVC the 1.x chart created and everything in it. See [Upgrading In Place from 1.5.0](#upgrading-in-place-from-1-5-0) or [Migrating from 1.x](#migrating-from-1-x).

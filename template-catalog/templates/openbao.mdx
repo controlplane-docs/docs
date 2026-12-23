@@ -75,7 +75,7 @@ Skip this section if you keep the default `static` seal. The `awskms` and `gcpck
 
 <Tabs>
   <Tab title="AWS KMS">
-    The chart binds the identity to your cloud account with your IAM policy (alongside the platform's `cpln-connector` policy), so the identity is usable as soon as it is created and no post-install step is needed.
+    The chart binds the identity to your cloud account with your key-scoped IAM policy, so the identity is usable as soon as it is created and no post-install step is needed. The seal plugin is downloaded on first boot (see [Seal and Auto-unseal](#seal-and-auto-unseal)).
 
     <Steps>
       <Step title="Create or pick a symmetric KMS key">
@@ -105,7 +105,7 @@ Skip this section if you keep the default `static` seal. The `awskms` and `gcpck
         ```
       </Step>
       <Step title="Install with seal.type set to awskms">
-        Pass `--set seal.type=awskms` together with the four `seal.aws.*` values. The server boots ready and uninitialized, exactly as in static mode — continue with [First Run](#first-run).
+        Pass `--set seal.type=awskms` together with the four `seal.aws.*` values. The server boots uninitialized, exactly as in static mode, and a wrong key or missing permission keeps it from starting — continue with [First Run](#first-run).
       </Step>
     </Steps>
   </Tab>
@@ -159,7 +159,7 @@ Install the chart from the marketplace registry, pointing the default static sea
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/openbao \
-  --version 2.0.0 --gvc GVC_NAME \
+  --version 2.1.0 --gvc GVC_NAME \
   --set seal.static.secretName=SECRET_NAME
 ```
 
@@ -199,8 +199,8 @@ Each block below is the shipped default for that part of `values.yaml`.
 
 ```yaml
 openbao:
-  # Official image; 2.6.x pinned deliberately (2.7 moves KMS seals to external plugins)
-  image: openbao/openbao:2.6.1
+  # Official image. 2.7+ runs the AWS/GCP KMS seals as external plugins, which the chart installs (seal.*.pluginImage)
+  image: openbao/openbao:2.7.4
   resources:
     minCpu: 250m
     maxCpu: 1000m
@@ -208,7 +208,7 @@ openbao:
     maxMemory: 1Gi
 ```
 
-The image is pinned to the `2.6.x` line on purpose: OpenBao 2.7 moves the built-in KMS auto-unseal mechanisms into external plugins, so a blind bump would break the `awskms` and `gcpckms` seal modes. Raise `maxMemory` for large secret sets or heavy PKI use.
+Raise `maxMemory` for large secret sets or heavy PKI use.
 
 <Note>
 On a stateful workload the ratio of `maxCpu` to `minCpu` may not exceed 4:1, and the defaults sit exactly at that limit. Raising `maxCpu` without raising `minCpu` crosses it and is rejected when the workload is applied.
@@ -235,6 +235,8 @@ seal:
     region: us-east-1
     cloudAccountName: my-aws-cloud-account
     policyName: my-openbao-kms-policy # customer-managed IAM policy granting Encrypt/Decrypt/DescribeKey on the key
+    # Official OpenBao AWS KMS seal plugin (openbao-plugins), pinned by digest; downloaded once at first boot
+    pluginImage: ghcr.io/openbao/openbao-plugin-kms-aws:v0.1.1@sha256:24a0a1294385a34224848d0d6ff2c9287f9c9b0ded1de953cc539dc76ced160c
 
   # gcpckms: keyless auto-unseal via GCP Cloud KMS through a Control Plane cloud account.
   gcp:
@@ -243,14 +245,18 @@ seal:
     keyRing: my-openbao-keyring
     cryptoKey: my-openbao-key
     cloudAccountName: my-gcs-cloud-account
+    # Official OpenBao GCP Cloud KMS seal plugin (openbao-plugins), pinned by digest; downloaded once at first boot
+    pluginImage: ghcr.io/openbao/openbao-plugin-kms-gcp:v0.1.1@sha256:8cdd065e849c9e2efa95806292d130b332976761e253a42723289ca6f9be3790
 ```
+
+From OpenBao 2.7 the AWS and GCP KMS seals are official external plugins ([openbao-plugins](https://github.com/openbao/openbao-plugins)). In the KMS modes the server downloads the plugin named by `pluginImage` on first boot (outbound HTTPS to `ghcr.io`), keeps it on the data volume and checks it against the image digest on every boot. A `pluginImage` without an `@sha256:` digest fails at render. The static seal is built in and downloads nothing.
 
 `seal.type` selects exactly one mode; only that mode's sub-block is used and the others are ignored.
 
 | Mode | How the barrier is unwrapped | What the chart does | What you provide |
 |---|---|---|---|
 | `static` (default) | With a 32-byte key read from a Control Plane opaque secret, injected into the container as an environment variable | Grants the identity `reveal` on the secret named in `seal.static.secretName` | The prerequisite secret — see [Static Seal](#static-seal) |
-| `awskms` | Encrypt/decrypt calls to your AWS KMS key through the cloud account | Binds the identity to the cloud account with `seal.aws.policyName` and the platform's `cpln-connector` policy | KMS key, cloud account and the key-scoped IAM policy — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup) |
+| `awskms` | Encrypt/decrypt calls to your AWS KMS key through the cloud account | Binds the identity to the cloud account with `seal.aws.policyName` | KMS key, cloud account and the key-scoped IAM policy — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup) |
 | `gcpckms` | Encrypt/decrypt calls to your Cloud KMS key through the cloud account | Links the identity to the cloud account with no IAM binding | Key ring, crypto key, cloud account and a post-install grant on the key — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup) |
 
 In every mode the server unseals itself on boot with no operator action. In the KMS modes no unseal key is mounted and no cloud access key is issued to the container.
@@ -368,6 +374,13 @@ Install with `publicAccess.enabled: false` (the default). The server boots **uni
 
 ## Operations
 
+### Upgrading from 2.0.0
+
+- **Static seal:** nothing to change. The server restarts on OpenBao 2.7.4 and unseals from the same key.
+- **KMS seals:** the restarted server downloads the seal plugin on its first boot (outbound HTTPS to `ghcr.io`) and then unseals with the same key as before. No values change is needed.
+- **`awskms` now checks the key at every boot:** a wrong key or missing permission keeps the server from starting, where 2.0.0 booted and failed only at `bao operator init`.
+- **`gcpckms` installs:** use 2.1.0 or later; earlier versions are rejected by the platform when the identity is applied.
+
 ### Upgrading from 1.x
 
 An initialized 1.x release keeps its data, keys and root token; nothing to re-run.
@@ -444,19 +457,12 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
 
     **Fix:** grant both `roles/cloudkms.cryptoKeyEncrypterDecrypter` and `roles/cloudkms.viewer` on the key to the service account named by the identity's `status.objectName` — see [KMS Auto-unseal Setup](#kms-auto-unseal-setup). The workload recovers on its own. Confirm the identity is healthy with `cpln identity get RELEASE_NAME-openbao-identity --gvc GVC_NAME -o yaml` (`status.gcp.usable`).
   </Accordion>
-  <Accordion title="awskms server is ready but bao operator init fails with a KMS error">
-    **Symptom:** in `awskms` mode the workload is uninitialized, and `bao operator init` fails with an AWS KMS access or key error instead of printing recovery keys.
+  <Accordion title="awskms workload restarts repeatedly and never starts">
+    **Symptom:** in `awskms` mode the workload restarts repeatedly and its logs show an AWS KMS access or key error.
 
-    **Cause:** `seal.aws.kmsKeyId` or `seal.aws.region` does not match the key, or the IAM policy named in `seal.aws.policyName` does not grant `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` on it. A wrong key does not stop the server from booting; it surfaces at the first seal operation.
+    **Cause:** `seal.aws.kmsKeyId` or `seal.aws.region` does not match the key, or the IAM policy named in `seal.aws.policyName` does not grant `kms:Encrypt`, `kms:Decrypt` and `kms:DescribeKey` on it. The server checks the key with `kms:DescribeKey` at every boot, so a wrong key or policy stops it from starting.
 
-    **Fix:** check the identity with `cpln identity get RELEASE_NAME-openbao-identity --gvc GVC_NAME -o yaml`, correct the policy or the values, and upgrade the release. The server has not been initialized, so nothing is lost.
-  </Accordion>
-  <Accordion title="Logs warn that the Auto Unseal mechanism has moved into an external plugin">
-    **Symptom:** every boot in `awskms` or `gcpckms` mode logs `Support for this Auto Unseal mechanism has been moved into an external plugin`.
-
-    **Cause:** an upstream deprecation notice. On the pinned `2.6.1` image the built-in KMS seals still work; the notice is why the image is pinned to the 2.6.x line.
-
-    **Fix:** none needed. Do not bump `openbao.image` to 2.7 or later without arranging the external seal plugin — the KMS seal modes would stop working.
+    **Fix:** check the identity with `cpln identity get RELEASE_NAME-openbao-identity --gvc GVC_NAME -o yaml`, correct the policy or the values, and upgrade the release. 
   </Accordion>
   <Accordion title="Logs mention raft FSM db file has wider permissions than needed">
     **Symptom:** `raft FSM db file has wider permissions than needed` appears in the logs on startup.
@@ -473,7 +479,7 @@ Either backup is encrypted by the barrier, so it is only readable by a server un
 - **Run `bao operator init` once after install and store the output** — the recovery keys and root token are printed a single time, to your terminal only, and recovery keys cannot unseal the server.
 - **Do not switch `seal.type` after initialization** — changing modes requires an OpenBao seal migration, not a values change.
 - **`gcpckms` needs its key grant applied after install** — the workload crash-loops on `cloudkms.cryptoKeys.get` until both roles are granted on the key, then recovers on its own.
-- **Keep `openbao.image` on the 2.6.x line** — 2.7 moves the KMS seals into external plugins and would break `awskms` and `gcpckms`.
+- **KMS modes fetch the seal plugin from `ghcr.io` on first boot** (cached on the data volume afterwards) — keep outbound HTTPS open and `pluginImage` pinned by digest.
 - **Private by default** — initialize and configure authentication through `cpln port-forward`, then set `initialized: true` and `publicAccess.enabled: true` to expose the API and web UI on the canonical endpoint. Public access is refused at render while `initialized` is `false`.
 - **If the exec session drops before `bao operator init` prints its output**, the keys are lost while the server is initialized: uninstall and reinstall (nothing is stored yet), then initialize again.
 - **Data survives restarts and upgrades; uninstall deletes the volume set** (a final snapshot is kept for 7 days) and leaves your unseal-key secret in place. A reinstall starts uninitialized.
