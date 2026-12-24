@@ -1,0 +1,324 @@
+---
+title: MySQL Highly Available
+icon: /template-catalog/templates/icons/mysql-highly-available.png
+description: MySQL 9.7 InnoDB Cluster with Group Replication, automatic failover and MySQL Router in one location. Optional S3 backups with point-in-time restore. Deploys into an existing GVC and needs three secrets created first.
+keywords: ['mysql ha', 'mysql cluster', 'innodb cluster', 'group replication', 'mysql router', 'automatic failover', 'rds mysql alternative', 'aurora mysql alternative', 'point-in-time recovery', 'xtrabackup', 'database template']
+---
+
+## Overview
+
+MySQL Highly Available deploys MySQL Community 9.7 LTS as an InnoDB Cluster: three Group Replication members (3, 5 or 7) in one location, in single-primary mode. A majority of members certifies every commit, so a failover loses no acknowledged transaction. A [MySQL Router](https://dev.mysql.com/doc/mysql-router/9.7/en/) workload gives applications one stable address that always reaches the current primary, plus a read-only port for the secondaries. Optional Percona XtraBackup full backups and continuous binlog shipping to Amazon S3 allow point-in-time restore.
+
+<Note>
+This template deploys into an existing [GVC](/reference/gvc) that you already have. It does not create or manage a GVC. Every workload runs in each location the GVC has, and nothing replicates between locations, so use a GVC with a single location.
+</Note>
+
+### What Gets Created
+
+| Resource | Name | Purpose | Optional |
+|---|---|---|---|
+| Workload | `RELEASE_NAME-mysql-ha` | Group Replication members (stateful, `replicas` replicas, TCP `3306`); container `mysql` | — |
+| Workload | `RELEASE_NAME-mysql-ha-router` | MySQL Router (standard, `router.replicas` replicas): port `3306` reads and writes on the primary, port `3307` reads on the secondaries; container `router` | — |
+| Container | `backup` on `RELEASE_NAME-mysql-ha` | Full backups and binlog shipping to S3 | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-mysql-ha-backup-cleanup` | Cron job that deletes backups older than `keepDays`; container `backup-cleanup` | `backup.retention.enabled: true` |
+| Volume Set | `RELEASE_NAME-mysql-ha-vs` | One `ext4` volume per member with daily snapshots | — |
+| Identity | `RELEASE_NAME-mysql-ha-identity` | Members' identity; carries the cloud account binding for backups | — |
+| Identity | `RELEASE_NAME-mysql-ha-router-identity` | Router's identity | — |
+| Identity | `RELEASE_NAME-mysql-ha-cleanup-identity` | Retention job's own identity, so members can never delete a backup | `backup.retention.enabled: true` |
+| Policy | `RELEASE_NAME-mysql-ha-policy` | Grants the members `reveal` on the three secrets you created and the startup scripts | — |
+| Policy | `RELEASE_NAME-mysql-ha-router-policy` | Grants Router `reveal` on the Router password secret and its script | — |
+| Policy | `RELEASE_NAME-mysql-ha-volume-policy` | Lets members grow their own volumes | — |
+| Policy | `RELEASE_NAME-mysql-ha-cleanup-policy` | Grants the retention job `reveal` on its script | `backup.retention.enabled: true` |
+| Secret | `RELEASE_NAME-mysql-ha-scripts` | Startup, backup and cleanup scripts | — |
+
+## Prerequisites
+
+Three secrets must exist before you install. Secrets are org-level, so no GVC flag is involved. Give each release its own secret names.
+
+<Steps>
+  <Step title="Create the application credentials secret">
+    A [dictionary secret](/guides/create-secret/dictionary) with `username`, `password` and `database`. The primary creates that user and database once, when the cluster is first created.
+
+    ```bash
+    cpln secret create-dictionary --name CREDENTIALS_SECRET_NAME \
+      --entry username=appuser \
+      --entry password='YOUR-STRONG-PASSWORD' \
+      --entry database=appdb
+    ```
+
+    Set `credentialsSecretName` to this name.
+  </Step>
+  <Step title="Create the root password secret">
+    The MySQL root password. The members also use it to manage the cluster.
+
+    ```bash
+    printf '%s' "$(openssl rand -hex 32)" | cpln secret create-opaque --name ROOT_SECRET_NAME --encoding plain -f -
+    ```
+
+    Set `rootPasswordSecretName` to this name.
+  </Step>
+  <Step title="Create the Router password secret">
+    The password of MySQL Router's own account.
+
+    ```bash
+    printf '%s' "$(openssl rand -hex 32)" | cpln secret create-opaque --name ROUTER_SECRET_NAME --encoding plain -f -
+    ```
+
+    Set `routerPasswordSecretName` to this name.
+  </Step>
+</Steps>
+
+<Warning>
+**Create the secrets before installing, or the deployment wedges silently.** A secret name that points at a secret which does not exist installs successfully and then never starts. The container never runs, so `cpln logs` returns zero lines. The one place the reason appears is `status.versions[].message`:
+
+```bash
+cpln workload get-deployments RELEASE_NAME-mysql-ha --gvc GVC_NAME -o yaml
+```
+
+Use `get-deployments` — plain `cpln workload get` has no `versions` key. After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-mysql-ha --gvc GVC_NAME`.
+</Warning>
+
+Backups are optional and need an S3 bucket, a Control Plane cloud account and an IAM policy; see [Backing Up](#backing-up).
+
+## Installation
+
+Install the chart from the marketplace registry, pointing it at the secrets you created:
+
+```bash
+cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mysql-highly-available \
+  --version 1.0.0 --gvc GVC_NAME \
+  --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
+  --set rootPasswordSecretName=ROOT_SECRET_NAME \
+  --set routerPasswordSecretName=ROUTER_SECRET_NAME
+```
+
+Or follow the instructions for your preferred method:
+
+<CardGroup cols={2}>
+    <Card title="UI" href="/template-catalog/install-manage/ui" icon="laptop">
+    Browse, install, and manage templates visually
+    </Card>
+    <Card title="CLI" href="/template-catalog/install-manage/cli" icon="terminal">
+    Manage templates from your terminal
+    </Card>
+    <Card title="Terraform" href="/template-catalog/install-manage/terraform" icon={<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><g fill-rule="evenodd"><path d="M77.941 44.5v36.836L46.324 62.918V26.082zm0 0" fill="#5c4ee5"/><path d="M81.41 81.336l31.633-18.418V26.082L81.41 44.5zm0 0" fill="#4040b2"/><path d="M11.242 42.36L42.86 60.776V23.941L11.242 5.523zm0 0M77.941 85.375L46.324 66.957v36.82l31.617 18.418zm0 0" fill="#5c4ee5"/></g></svg>}>
+    Declare templates in your Terraform configurations
+    </Card>
+    <Card title="Pulumi" href="/template-catalog/install-manage/pulumi" icon={<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" id="Pulumi-Icon--Streamline-Svg-Logos" height="24" width="24">
+        <desc>
+            Pulumi Icon Streamline Icon: https://streamlinehq.com
+        </desc>
+        <path fill="#f26e7e" d="M4.683025 13.3318c0.869125 -0.5018 0.870575 -2.1264 0.003225 -3.62865s-2.27504 -2.313275 -3.1441725 -1.811475C0.672945 8.3935 0.6715 10.0181 1.53885 11.52035c0.86735 1.502275 2.27505 2.313275 3.144175 1.81145Zm0.0052 3.2167c0.86735 1.502275 0.865925 3.126875 -0.003225 3.628675 -0.86915 0.5018 -2.2768275 -0.309225 -3.144175 -1.81145 -0.8673525 -1.50225 -0.8659075 -3.126875 0.003225 -3.628675 0.8691325 -0.5018 2.276825 0.309225 3.144175 1.81145Zm5.922875 3.4243c0.86735 1.50225 0.8659 3.126775 -0.003225 3.62875 -0.869125 0.501775 -2.27685 -0.309325 -3.1442 -1.81155 -0.867325 -1.50225 -0.865875 -3.12685 0.00325 -3.628675 0.869125 -0.5018 2.276825 0.309225 3.144175 1.811475Zm-0.001925 -6.845275c0.86735 1.50225 0.8659 3.12685 -0.003225 3.628675 -0.869125 0.5018 -2.276825 -0.309225 -3.144175 -1.811475 -0.86735 -1.50225 -0.8659 -3.12685 0.003225 -3.62865 0.869125 -0.501825 2.276825 0.3092 3.144175 1.81145Z" stroke-width="0.25"></path>
+        <path fill="#8a3391" d="M22.45775 11.524125c0.86725 -1.502225 0.865925 -3.12685 -0.003225 -3.62865 -0.869125 -0.501825 -2.276825 0.3092 -3.144175 1.811475 -0.86735 1.50225 -0.8659 3.126825 0.003225 3.62865 0.869125 0.501825 2.276825 -0.3092 3.144175 -1.811475Zm0.000175 3.2151c0.869075 0.5018 0.870625 2.1264 0.003225 3.62865 -0.86735 1.50225 -2.27505 2.313275 -3.144175 1.81145 -0.869125 -0.5018 -0.870575 -2.126425 -0.003225 -3.62865 0.86735 -1.50225 2.27505 -2.313275 3.144175 -1.81145ZM16.536225 18.157875c0.86915 0.501825 0.8706 2.126425 0.00325 3.628675 -0.86735 1.502125 -2.275075 2.313225 -3.1442 1.81145 -0.869125 -0.50175 -0.870575 -2.126425 -0.003225 -3.62865 0.867375 -1.502275 2.27505 -2.3133 3.144175 -1.811475Zm-0.003325 -6.843775c0.869125 0.5018 0.870575 2.126425 0.003225 3.628675s-2.27505 2.313275 -3.1442 1.811475c-0.869125 -0.501825 -0.870575 -2.126425 -0.003225 -3.628675 0.86735 -1.502275 2.27505 -2.313275 3.1442 -1.811475Z" stroke-width="0.25"></path>
+        <path fill="#f7bf2a" d="M15.138225 2.06721c0 1.003615 -1.40625 1.817215 -3.14095 1.817215 -1.7347 0 -3.14095 -0.8136 -3.14095 -1.817215C8.856325 1.06359 10.262575 0.25 11.997275 0.25c1.7347 0 3.14095 0.81359 3.14095 1.81721ZM9.2166 5.482375c0 1.003625 -1.40625 1.8172 -3.14095 1.8172 -1.7347 0 -3.14095 -0.813575 -3.14095 -1.8172s1.40625 -1.817225 3.14095 -1.817225c1.7347 0 3.14095 0.8136 3.14095 1.817225Zm8.71005 1.8172c1.7347 0 3.14095 -0.813575 3.14095 -1.8172s-1.40625 -1.817225 -3.14095 -1.817225c-1.7347 0 -3.14095 0.8136 -3.14095 1.817225s1.40625 1.8172 3.14095 1.8172Zm-2.788425 1.605625c0 1.003625 -1.40625 1.8172 -3.14095 1.8172 -1.7347 0 -3.14095 -0.813575 -3.14095 -1.8172 0 -1.0036 1.40625 -1.8172 3.14095 -1.8172 1.7347 0 3.14095 0.8136 3.14095 1.8172Z" stroke-width="0.25"></path>
+        </svg>}>
+    Declare templates in your Pulumi programs
+    </Card>
+</CardGroup>
+
+## Configuration
+
+### Cluster
+
+```yaml
+replicas: 3 # Group Replication members: 3, 5 or 7 (a majority must stay up to accept writes)
+image: mysql:9.7.4.1 # MySQL Community 9.7 LTS (includes MySQL Shell); stay on the 9.7 series
+resources:
+  minCpu: 250m
+  maxCpu: 1
+  minMemory: 1Gi
+  maxMemory: 2Gi
+innodbBufferPoolSize: 768M # InnoDB cache per member; keep it near 40% of resources.maxMemory
+multiZone: false # spread members across availability zones; never turn it off once it has been on
+```
+
+### Credentials Storage and Access
+
+```yaml
+credentialsSecretName: my-mysql-ha-credentials # dictionary: username, password, database (your app's login)
+rootPasswordSecretName: my-mysql-ha-root-password # opaque (encoding: plain): the MySQL root password
+routerPasswordSecretName: my-mysql-ha-router-password # opaque (encoding: plain): MySQL Router's own account
+
+volumeset:
+  capacity: 10 # initial capacity per member in GiB (minimum is 10)
+  autoscaling:
+    enabled: true # grows each member's volume as data and binlogs grow
+    maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
+    minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
+    scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *" # volume snapshots of every member, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d # how long each snapshot is kept
+
+internalAccess: # who may connect to MySQL Router (the endpoint applications use) and to the members
+  type: same-gvc # options: none, same-gvc, same-org, workload-list
+  workloads: [] # only used when type is workload-list
+    #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
+```
+
+The members' firewall follows `internalAccess`: the same workloads as Router, plus the members and Router themselves. With `workload-list` or `none`, the platform takes a few minutes to admit a newly created workload, so after a fresh install Router starts serving a few minutes later.
+
+### MySQL Router
+
+```yaml
+router:
+  image: container-registry.oracle.com/mysql/community-router:9.7.1 # MySQL Router 9.7
+  replicas: 2
+  resources:
+    cpu: 250m
+    memory: 256Mi
+```
+
+### Backups
+
+```yaml
+backup:
+  enabled: false
+  image: percona/percona-xtrabackup:9.7.2-3 # Percona XtraBackup 9.7 (includes mysqlbinlog and the AWS CLI)
+  intervalSeconds: 86400 # a full backup every 24 h (minimum 3600)
+  binlogFlushSeconds: 60 # binlogs ship at least this often: the most recent data a restore can lose (10-3600)
+  resources: # the backup container on each member
+    cpu: 500m
+    memory: 512Mi
+
+  aws:
+    bucket: my-mysql-ha-backup-bucket
+    region: us-east-1
+    cloudAccountName: my-backup-cloudaccount
+    policyName: my-mysql-ha-backup-policy # IAM policy scoped to the bucket: write + read, no delete (README, Storage setup)
+    prefix: "" # object prefix; empty means mysql-ha/RELEASE. Objects go under PREFIX/LOCATION/
+
+  retention:
+    enabled: false
+    dryRun: true # true = only log what would be deleted; set false to delete
+    schedule: "0 8 * * *" # daily at 8am UTC
+    keepDays: 7 # point-in-time restore reaches back this far
+    maxAgeHours: 36 # delete nothing (and fail) if the newest verified backup is older than this
+    resources:
+      cpu: 100m
+      memory: 128Mi
+    aws:
+      policyName: my-mysql-ha-cleanup-policy # IAM policy: list + read + delete, no write (README)
+```
+
+### Restore
+
+```yaml
+backup:
+  restore:
+    enabled: false
+    fromPrefix: "" # the source release's prefix in the same bucket, e.g. mysql-ha/my-old-release
+    backupName: LATEST # a full backup name from the bucket (e.g. 20261221T030000Z), or LATEST
+    targetTime: "" # UTC "YYYY-MM-DD HH:MM:SS" to stop at; empty replays every shipped binlog
+```
+
+## Connecting
+
+| What | Address | Notes |
+|---|---|---|
+| Read/write endpoint | `RELEASE_NAME-mysql-ha-router.GVC_NAME.cpln.local:3306` | Always reaches the current primary |
+| Read-only endpoint | `RELEASE_NAME-mysql-ha-router.GVC_NAME.cpln.local:3307` | Reaches the secondaries |
+| Application login | `username`, `password` and `database` from `credentialsSecretName` | Read with `cpln secret reveal CREDENTIALS_SECRET_NAME -o yaml` |
+| Admin login | `root` with the password from `rootPasswordSecretName` | Read with `cpln secret reveal ROOT_SECRET_NAME -o yaml` |
+
+Connect through Router, never to a member. MySQL 9 signs in with `caching_sha2_password`, so a client's first login needs TLS or the server's RSA public key. Router serves TLS with a self-signed certificate; no certificate or secret is needed. In your driver, turn on TLS without certificate verification (Node.js mysql2: `ssl: { rejectUnauthorized: false }`) or allow public-key retrieval (JDBC: `allowPublicKeyRetrieval=true`). The `mysql` client uses TLS by default.
+
+To verify from your machine, open a tunnel and connect:
+
+```bash
+cpln port-forward RELEASE_NAME-mysql-ha-router 3306:3306 --gvc GVC_NAME
+```
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u USERNAME -p DATABASE -e 'select @@hostname, @@read_only'
+```
+
+## Operations
+
+### Backing Up
+
+Backups are optional (`backup.enabled: true`) and go to Amazon S3 only.
+
+<Steps>
+  <Step title="Create the bucket and cloud account">
+    Create an S3 bucket and a Control Plane [cloud account](/guides/create-cloud-account) for its AWS account.
+  </Step>
+  <Step title="Create the backup IAM policy">
+    Create an IAM policy named as `backup.aws.policyName`. It covers every release's prefix under `mysql-ha/`, so a restore can read another release's backups. Replace `BUCKET` with your bucket name:
+
+    ```json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        { "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"],
+          "Resource": "arn:aws:s3:::BUCKET/mysql-ha/*" },
+        { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::BUCKET",
+          "Condition": { "StringLike": { "s3:prefix": ["mysql-ha/*"] } } }
+      ]
+    }
+    ```
+  </Step>
+  <Step title="Create the retention policy (optional)">
+    For retention cleanup, create a second policy named as `backup.retention.aws.policyName` with `s3:ListBucket` (same condition), `s3:GetObject` and `s3:DeleteObject` on the same resources. The cleanup job runs under its own identity, so the members can never delete a backup. If you set `prefix`, use it in place of `mysql-ha` in both policies.
+  </Step>
+</Steps>
+
+One member backs up at a time: the first ONLINE secondary, or the primary when it is alone. Every member ships its own closed binlogs, so the stream survives a failover; binlog storage is about `replicas` times one member's binlogs. A backup counts only once its `manifest.json` is written. Objects are stored under `PREFIX/LOCATION/full/NAME/` and `PREFIX/LOCATION/binlogs/`.
+
+Retention starts in dry-run mode and only logs what it would delete. Set `backup.retention.dryRun: false` to delete. It removes verified full backups older than `keepDays` (always keeping the newest) and the binlogs no kept backup needs.
+
+### Restoring a Backup
+
+A restore always builds a NEW release from another release's backups, and applies only when the new cluster is first created. Install a new release with the same bucket settings and:
+
+```yaml
+backup:
+  enabled: true
+  restore:
+    enabled: true
+    fromPrefix: mysql-ha/my-old-release # the source release's prefix
+    backupName: LATEST # or a backup name from the bucket, e.g. 20261221T030000Z
+    targetTime: "2026-12-21 14:30:00" # UTC; empty replays every shipped binlog
+```
+
+The first member restores the newest full backup that finished before `targetTime` and replays one member's shipped binlogs up to it. A stream with a gap is skipped for another member's; if every stream has one, the restore stops with an error naming the missing transactions. Only when no binlogs were shipped at all does it stop at the full backup. The other members then join by clone, and this release's own secrets and prefix apply. Progress shows in the logs of `RELEASE_NAME-mysql-ha` as lines starting `restore:`:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-mysql-ha"} |= "restore:"' --limit 50 --since 10m
+```
+
+After the restore completes, set `backup.restore.enabled: false`. A member that later starts with an empty volume while another member is reachable joins by clone instead of restoring.
+
+### Scaling and Availability
+
+`replicas` sets the number of members (3, 5 or 7); a majority must stay up to accept writes. With 3 members, two down means no writes until one returns. After a complete outage the cluster restarts by itself once every member is reachable again, and after 10 minutes an `ERROR complete outage` log line reports how many members are missing. A member that returns with a lost or stale volume rejoins by copying a healthy member (clone). Forcing a minority to continue (`cluster.forceQuorumUsingPartitionOf()` in MySQL Shell) is always a manual decision.
+
+Upgrades restart members one at a time, highest index first. Each restart waits for the previous member to rejoin, and the primary hands its role to a secondary before it stops. A data directory from another MySQL series is refused: that member stays not ready and the rollout stops while the others serve. Moving to another series is a restore into a new release.
+
+## Important Notes
+
+- **Never turn `multiZone` off once it has been on.** Each volume stays in its zone, so a member whose volume is in another zone cannot be scheduled and the rollout stops at it. Turning it on later is safe; keep it in your values file on every upgrade. To recover, upgrade with it on, then run `cpln workload force-redeployment RELEASE_NAME-mysql-ha --gvc GVC_NAME`.
+- **Install into a GVC with one location.** Each extra location runs a separate cluster with its own data.
+- **Every table needs a primary key** under Group Replication. Tables created without one get an invisible `my_row_id` key automatically.
+- **Members fill their disks together.** Every member holds the same data, so a full disk stops the whole cluster. Members log a `WARN` at 80% full once autoscaling cannot grow the volume further, and an `ERROR` at 95%: raise `volumeset.autoscaling.maxCapacity` before then. MySQL reuses the space of deleted rows but never returns it, and volumes never shrink; `OPTIMIZE TABLE` compacts a table.
+- **A new or replaced member grows its own volume before it copies the data.** Before joining by clone it expands its volume to fit the cluster's data, up to `maxCapacity`. With autoscaling off it logs the `cpln volumeset expand` command to run instead. A volume can be expanded at most 4 times in 24 hours.
+- **Uninstalling keeps a final snapshot of every volume,** billed until its `retentionDuration` ends.
+- **Passwords are applied when the cluster is created.** To rotate one, first run `ALTER USER` through Router as root. Then update the secret and run `cpln workload force-redeployment RELEASE_NAME-mysql-ha --gvc GVC_NAME`; a secret change alone redeploys nothing.
+- **Stay on the 9.7 series.** Keep `image` on 9.7 for upgrades.
+
+## External References
+
+<CardGroup cols={2}>
+    <Card title="InnoDB Cluster" icon="book" href="https://dev.mysql.com/doc/mysql-shell/9.7/en/mysql-innodb-cluster.html">
+    Creating and administering an InnoDB Cluster with MySQL Shell
+    </Card>
+    <Card title="Group Replication" icon="database" href="https://dev.mysql.com/doc/refman/9.7/en/group-replication.html">
+    Single-primary mode, failover and recovery
+    </Card>
+    <Card title="MySQL Router" icon="book" href="https://dev.mysql.com/doc/mysql-router/9.7/en/">
+    Router routing ports and configuration
+    </Card>
+    <Card title="Percona XtraBackup" icon="github" href="https://docs.percona.com/percona-xtrabackup/9.7/">
+    Full backup and prepare reference
+    </Card>
+</CardGroup>
