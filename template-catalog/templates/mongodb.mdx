@@ -7,7 +7,7 @@ keywords: ['mongo', 'nosql', 'json db', 'document store', 'mongosh', 'mongoresto
 
 ## Overview
 
-MongoDB is a document-oriented NoSQL database for flexible, schema-free data. This template deploys one MongoDB 8 instance (`mongo:8.2.3`) on a persistent volume, reachable from other workloads in your [GVC](/reference/gvc) and optionally from the internet through a direct load balancer, with optional scheduled `mongodump` backups to AWS S3 or GCS.
+MongoDB is a document-oriented NoSQL database for flexible, schema-free data. This template deploys one MongoDB 8 instance (`mongo:8.3.18`) on a persistent volume, reachable from other workloads in your [GVC](/reference/gvc) and optionally from the internet through a direct load balancer, with optional scheduled `mongodump` backups to AWS S3 or GCS.
 
 Database credentials are **not** template values. MongoDB reads its username, password and database name from a dictionary secret you create before installing, so no password passes through Helm or lands in the release.
 
@@ -81,7 +81,7 @@ Create the [prerequisite secret](#prerequisites), then install with the name of 
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mongodb \
-  --version 1.4.2 --gvc GVC_NAME \
+  --version 1.6.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=SECRET_NAME
 ```
 
@@ -114,7 +114,7 @@ Each block below is the shipped default for that part of `values.yaml`.
 ### Image and Resources
 
 ```yaml
-image: mongo:8.2.3
+image: mongo:8.3.18
 
 resources:
   minCpu: 200m
@@ -151,7 +151,12 @@ volumeset:
     maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+The schedule is a 5-field cron in UTC with a single fixed minute: the platform takes snapshots at most hourly, and the chart refuses a more frequent schedule at render. Deleting the volume set (uninstall) takes a final snapshot whatever the schedule.
 
 ### Internal Access
 
@@ -245,7 +250,7 @@ mongosh "mongodb://USERNAME:PASSWORD@127.0.0.1:27017/?authSource=admin"
 
 ### Backing Up
 
-When `backup.enabled` is `true`, the `RELEASE_NAME-mongo-backup` cron workload runs `mongodump` on `backup.schedule`, authenticating with the username and password from your credentials secret. Each run writes one gzip-compressed archive of **every database on the instance** — not only the one named in your secret — to `PREFIX/mongo-YYYY-MM-DDTHH-MM-SSZ.archive.gz` in your bucket. Backups do not delete older archives; manage retention with a bucket lifecycle rule.
+When `backup.enabled` is `true`, the `RELEASE_NAME-mongo-backup` cron workload runs `mongodump` on `backup.schedule`, authenticating with the username and password from your credentials secret. Each run writes one gzip-compressed archive of **every database on the instance** — not only the one named in your secret — to `PREFIX/mongo-YYYY-MM-DDTHH-MM-SSZ.archive.gz` in your bucket. Backups do not delete older archives; manage retention with a bucket lifecycle rule. `backup.schedule` is a standard 5-field cron in UTC; schedules that start with `*`, such as `"*/5 * * * *"`, are accepted.
 
 <Steps>
   <Step title="AWS S3">
@@ -328,7 +333,7 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-The archive is a `mongodump --archive --gzip` file, so it is restored with `mongorestore --gzip --archive`. The `mongo:8.2.3` image already contains `mongorestore`, and the container already holds the credentials in its environment, so the restore runs inside the database container. Raw binary cannot pass through `cpln workload exec` intact, so the archive is base64-encoded on the way in.
+The archive is a `mongodump --archive --gzip` file, so it is restored with `mongorestore --gzip --archive`. The `mongo:8.3.18` image already contains `mongorestore`, and the container already holds the credentials in its environment, so the restore runs inside the database container. Raw binary cannot pass through `cpln workload exec` intact, so the archive is base64-encoded on the way in.
 
 <Note>
 This procedure matches how the backup job writes its archives and the tools present in the shipped images, but it has not been rehearsed against a live install of this template. Rehearse it on a throwaway release before you depend on it.
@@ -435,7 +440,38 @@ them from your values. See Prerequisites in the README.
 
 #### From 1.4.0 with AWS backups
 
-Version 1.4.1 removes `aws::ReadOnlyAccess` from the backup identity. That AWS managed policy granted read access to **every bucket in your AWS account** and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your bucket-scoped policy happened to omit. Before upgrading, make sure your IAM policy contains the full action list under [Backing Up](#backing-up); if it already matches, no action is needed. The identity now carries `cpln-connector` and your bucket-scoped policy only.
+Version 1.4.1 removes `aws::ReadOnlyAccess` from the backup identity. That AWS managed policy granted read access to **every bucket in your AWS account** and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your bucket-scoped policy happened to omit. Before upgrading, make sure your IAM policy contains the full action list under [Backing Up](#backing-up); if it already matches, no action is needed. From 1.5.0 the identity carries your bucket-scoped policy only.
+
+### Upgrading from 1.5.0
+
+Version 1.6.0 moves MongoDB from 8.2.3 to 8.3.18. MongoDB 8.2 reached end of life on 2026-07-31, and 8.3 receives security fixes until 2029-10-31. Versions 1.1.0 to 1.5.0 all run 8.2.3, so the same steps apply to each. MongoDB 8.3 starts on an 8.2 data directory; the feature compatibility version (FCV) stays at `8.2` until you raise it.
+
+1. Take a backup: a volume snapshot, or a `mongodump` (see [Backing Up](#backing-up)).
+
+   ```bash
+   cpln volumeset snapshot create RELEASE_NAME-mongo-vs --snapshot-name before-mongo-8-3 --gvc GVC_NAME
+   ```
+
+2. Check that the FCV is `8.2`. If it is lower, raise it to `8.2` on your current version first (step 4 with `"8.2"`).
+
+   ```bash
+   cpln workload exec RELEASE_NAME-mongo --gvc GVC_NAME --container mongo -- \
+     mongosh --quiet -u USERNAME -p 'PASSWORD' --authenticationDatabase admin \
+     --eval 'db.adminCommand({getParameter: 1, featureCompatibilityVersion: 1}).featureCompatibilityVersion.version'
+   ```
+
+3. Upgrade the release to 1.6.0 with the same values. The replica restarts on 8.3.18 with the same data. While the FCV is still `8.2`, upgrading the release back to 1.5.0 returns it to 8.2.3.
+4. Once your applications work on 8.3, raise the FCV. After this, 1.5.0 no longer starts on the data: the container exits with code 62, and upgrading back to 1.6.0 brings it up again. A later upgrade to MongoDB 9.0 requires FCV `8.3`.
+
+   ```bash
+   cpln workload exec RELEASE_NAME-mongo --gvc GVC_NAME --container mongo -- \
+     mongosh --quiet -u USERNAME -p 'PASSWORD' --authenticationDatabase admin \
+     --eval 'db.adminCommand({setFeatureCompatibilityVersion: "8.3", confirm: true})'
+   ```
+
+A new install of 1.6.0 starts at FCV `8.3`.
+
+Upgrading from 1.4.2 or earlier also turns on daily volume snapshots. Set `volumeset.snapshots.schedule: ""` to keep them off.
 
 ### Scaling and Availability
 
