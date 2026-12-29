@@ -1,7 +1,7 @@
 ---
 title: RabbitMQ
 icon: /template-catalog/templates/icons/rabbitmq.png
-description: Deploy RabbitMQ on Control Plane using the Template Catalog. A single-node message broker with the management plugin and a persistent volume, installed into an existing GVC. Covers the prerequisite credentials secret, connecting, backing up definitions, and upgrading from template version 1.1.1.
+description: Deploy RabbitMQ 4.2 on Control Plane from the Template Catalog. A single-node message broker with the management plugin and a persistent volume, installed into an existing GVC. Needs a credentials secret created before install. Covers connecting, backups and upgrading from 1.x.
 keywords: ['amqp', 'message queue', 'mq', 'task queue', 'kafka alternative', 'sqs alternative', 'pubsub', 'work queue', 'erlang broker', 'exchange', 'binding', 'rabbitmqctl', 'management plugin']
 ---
 
@@ -19,16 +19,16 @@ The broker's default user is not a template value. It comes from a dictionary se
 
 | Resource | Name | Purpose | Optional |
 |---|---|---|---|
-| Workload | `RELEASE_NAME-rabbitmq` | RabbitMQ broker (stateful, 1 replica) on the official `rabbitmq:3-management` image: AMQP on `5672`, management UI on `15672`, Prometheus metrics on `15692` | — |
-| Volume Set | `RELEASE_NAME-rabbitmq-vs` | Persistent storage at `/var/lib/rabbitmq` holding the message store, queue definitions, the user database and the Erlang cookie | — |
-| Secret | `RELEASE_NAME-rabbitmq-config` | Opaque secret mounted as `/etc/rabbitmq/rabbitmq.conf`; carries only the AMQP listener port | — |
+| Workload | `RELEASE_NAME-rabbitmq` | RabbitMQ broker (stateful, 1 replica) on the official `rabbitmq:4.2.9-management` image: AMQP on `5672`, management UI on `15672`, Prometheus metrics on `15692` | — |
+| Volume Set | `RELEASE_NAME-rabbitmq-vs` | Persistent storage at `/var/lib/rabbitmq` holding the message store, queue definitions, the user database and the Erlang cookie; snapshotted daily by default | — |
+| Secret | `RELEASE_NAME-rabbitmq-config` | Opaque secret mounted as `/etc/rabbitmq/rabbitmq.conf`; carries the AMQP listener port and the memory limit RabbitMQ sizes its memory alarm from | — |
 | Identity | `RELEASE_NAME-rabbitmq-identity` | Identity bound to the workload | — |
 | Policy | `RELEASE_NAME-rabbitmq-policy` | Grants the identity `reveal` on exactly two secrets: the config secret and the credentials secret you created | — |
 
 The template creates no credential secret of its own, and the Erlang cookie is never a value either: the broker generates it on first boot onto the volume set.
 
 <Warning>
-**Template version 1.2.0 is a breaking change** for anyone on 1.1.1 or earlier: the default-user values, the `firewall` block and `diskCapacity` were removed, and an upgrade that still sets them is refused at render. Read [Upgrading From Earlier Versions](#upgrading-from-earlier-versions) before you touch an existing release.
+**Upgrading to template version 2.0.0 is one-way.** It moves RabbitMQ from 3.13 to 4.2, and the upgraded data cannot run on 3.13 again. Read [Upgrading from 1.4.0 or Earlier](#upgrading-from-1-4-0-or-earlier) and snapshot the volume before you touch an existing release.
 </Warning>
 
 ## Prerequisites
@@ -63,7 +63,7 @@ The template creates no credential secret of its own, and the Erlang cookie is n
 cpln workload get-deployments RELEASE_NAME-rabbitmq --gvc GVC_NAME -o yaml
 ```
 
-It is `get-deployments` — plain `cpln workload get` has no `versions` key. Once the secret exists the workload recovers on its own after several minutes, or immediately if you force a redeployment:
+It is `get-deployments` — plain `cpln workload get` has no `versions` key. After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment`:
 
 ```bash
 cpln workload force-redeployment RELEASE_NAME-rabbitmq --gvc GVC_NAME
@@ -76,7 +76,7 @@ Install with the credentials secret name as the only required value:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/rabbitmq \
-  --version 1.2.0 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set credentialsSecretName=SECRET_NAME
 ```
 
@@ -120,11 +120,11 @@ The default user is written into the RabbitMQ database on **first boot only**. C
 
 ### Image
 
-The tag is part of the value. `3-management` is a floating tag, so a fresh install picks up the current 3.x management-enabled image:
+The tag is part of the value. Keep a `-management` tag, because the template serves the management UI and metrics from that image:
 
 ```yaml
 image:
-  repository: rabbitmq:3-management
+  repository: rabbitmq:4.2.9-management
 ```
 
 ### Resources
@@ -132,11 +132,13 @@ image:
 CPU and memory limits for the broker, and the inbound request timeout applied to the workload:
 
 ```yaml
-memory: 250Mi
+memory: 512Mi # RabbitMQ blocks publishers at 0.6 of this; keep it at 512Mi or more
 cpu: 200m
 
 timeoutSeconds: 30 # inbound request timeout in seconds
 ```
+
+RabbitMQ's memory alarm follows `memory`: at 0.6 of it the broker blocks every publisher, while consumers keep running. An idle broker alone uses about 165 MB, so a lower limit can leave publishing blocked from startup. Write the value with a unit such as `Mi` or `Gi`.
 
 ### Internal Access
 
@@ -157,7 +159,7 @@ A change to `internalAccess.type` can take several minutes to take effect. Re-te
 
 ### RabbitMQ Configuration
 
-The AMQP listener port is rendered into `/etc/rabbitmq/rabbitmq.conf`; it is the only setting that file carries. The credentials are delivered separately, as the `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` environment variables resolved from your secret:
+The AMQP listener port is rendered into `/etc/rabbitmq/rabbitmq.conf`, together with the memory total taken from `memory`. The credentials are delivered separately, as the `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` environment variables resolved from your secret:
 
 ```yaml
 rabbitmq_conf:
@@ -169,7 +171,7 @@ env:
 
 ### Storage
 
-The persistent volume backing `/var/lib/rabbitmq`. Snapshots are kept for 7 days and a final snapshot is taken when the volume set is deleted:
+The persistent volume backing `/var/lib/rabbitmq`, and its snapshot schedule:
 
 ```yaml
 volumeset:
@@ -177,7 +179,12 @@ volumeset:
       initialCapacity: 10 # In Gigabytes. For high-throughput-ssd minimum is '1000'
       fileSystemType: ext4 # ext4 / xfs
       performanceClass: general-purpose-ssd # high-throughput-ssd / general-purpose-ssd
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+The schedule is a 5-field cron in UTC with a single fixed minute; a more frequent schedule is refused. Deleting the volume set takes a final snapshot whatever the schedule.
 
 ## Connecting
 
@@ -218,17 +225,30 @@ cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME --quiet -- rabbitmqctl e
 
 The export contains every user's password hash, so store the file as carefully as the credentials secret itself.
 
-**Messages** cannot be exported from a running node — RabbitMQ requires the node to be stopped before its message store is copied, and the template does not offer a scheduled message backup. The volume set keeps 7 days of snapshots and takes a final snapshot when it is deleted; a snapshot of a running broker captures the disk at that moment, but restoring one into a new release has not been verified for this template.
+**Messages** are backed up with the volume. The volume set is snapshotted daily by default ([Storage](#storage)), and you can take a snapshot at any time:
+
+```bash
+cpln volumeset snapshot create RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME
+cpln volumeset snapshot get RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME
+```
+
+A snapshot captures the disk of a running broker at that moment.
 
 ### Restoring a Backup
 
-Definitions are restored by importing the file into a broker. `rabbitmqctl import_definitions -` reads standard input, so pass the file in with `--stdin`:
+**Definitions** are restored by importing the file into a broker. Pass the file in with `--stdin`; the command copies it into the container, imports it and removes the copy:
 
 ```bash
-cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME --stdin -- rabbitmqctl import_definitions - < definitions.json
+cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME --stdin --quiet -- sh -c 'cat > /tmp/definitions.json && rabbitmqctl import_definitions /tmp/definitions.json && rm /tmp/definitions.json' < definitions.json
 ```
 
-Importing recreates the topology — users, vhosts, permissions, policies, queues, exchanges and bindings — on the target broker. It does not restore messages, and it does not replace the default user the broker was bootstrapped with. This procedure follows the chart's configuration and RabbitMQ's own definitions documentation; it has not been exercised against a live install of this template, so rehearse it on a throwaway release before relying on it.
+Importing recreates users, vhosts, permissions, policies, queues, exchanges and bindings on the target broker. It does not restore messages.
+
+**A volume snapshot** restores the whole volume of the same release: messages, queues and users return to the moment of the snapshot, and anything written later is lost. The workload restarts onto the restored volume. `LOCATION_NAME` is the location the broker runs in.
+
+```bash
+cpln volumeset snapshot restore RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME --location LOCATION_NAME --volume-index 0
+```
 
 ### Rotating the Default User
 
@@ -240,43 +260,94 @@ cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME -- rabbitmqctl change_pa
 
 Then update the dictionary secret to match, so the value your team reads back with `cpln secret reveal` is the one that works. The broker never re-reads the secret, so updating it alone changes nothing. The alternative is to uninstall and reinstall, which deletes the volume set and every message on it.
 
-### Upgrading From Earlier Versions
+### Upgrading from 1.0.0
 
-Template version 1.1.1 and earlier took the RabbitMQ default user as plain Helm values, with a working default username and password published in the public template repository, and wrote them in plaintext into the mounted `rabbitmq.conf` secret. Version 1.2.0 moves them to the prerequisite secret and cleans up three other values:
+Do not upgrade a 1.0.0 release in place. Later versions renamed every resource, including the volume set, so an upgrade starts the broker on a new, empty volume and removes the old one with every queued message. Install a new release, move producers and consumers over once the old queues have drained, then remove the old release.
 
-| | 1.1.1 and earlier | 1.2.0 |
-|---|---|---|
-| Default user | `rabbitmq_conf.default_user` and `rabbitmq_conf.default_pass` values | `credentialsSecretName` → a dictionary secret you create |
-| How it reaches the broker | Written into the mounted `rabbitmq.conf` | `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` environment variables, resolved from the secret |
-| Internal firewall | `firewall.internal_inboundAllowType` | `internalAccess.type` |
-| Volume size | `diskCapacity` — read by nothing, so setting it had no effect | `volumeset.volume.initialCapacity` |
-| Request timeout | `timeoutSeconds` — read by nothing; the workload used a fixed 5 seconds | `timeoutSeconds`, now applied as set |
+### Upgrading from 1.1.x
 
-The `firewall` block was replaced for clarity only: external inbound was closed before and remains closed. The security fix in this release is the credential move.
+Versions 1.1.x took the default user from the `rabbitmq_conf.default_user` and `rabbitmq_conf.default_pass` values. The current version takes it from the credentials secret, replaces the `firewall` block with `internalAccess.type`, and removes `diskCapacity` (use `volumeset.volume.initialCapacity`). An upgrade that still sets a removed key is refused before anything changes.
 
 <Warning>
-**Treat a pre-1.2.0 broker's credentials as compromised, not merely outdated.** Upgrading moves them out of Helm values but changes neither the values nor the broker: the default user is written into the RabbitMQ database on **first boot only**, so an existing broker keeps whatever user it was bootstrapped with. After upgrading, rotate it in place as described in [Rotating the Default User](#rotating-the-default-user), or uninstall and reinstall — which deletes the volume set and every message on it.
+The default user published with 1.1.x (password `changeMe`) is public. Upgrading does not change the credentials of an existing broker, so change the password if your release used it.
 </Warning>
 
-<Warning>
-**Carrying old values forward stops the upgrade.** These conditions are rejected at render time, so the upgrade fails and the existing release is left untouched and running:
+<Steps>
+  <Step title="Read the user the broker already has">
+    The upgrade rewrites the secret that holds it, so read the `default_user` and `default_pass` lines first:
 
-| Value you set | Result |
-|---|---|
-| `rabbitmq_conf.default_user` | `was REMOVED in rabbitmq 1.2.0 … create a dictionary secret holding the keys username and password, and set credentialsSecretName to its name` |
-| `rabbitmq_conf.default_pass` | the same message |
-| `credentialsSecretName` empty | `credentialsSecretName is required — it names the dictionary secret holding the username and password keys` |
-| any `firewall.*` key | `The firewall block was REPLACED in rabbitmq 1.2.0 by internalAccess. Set internalAccess.type to none, same-gvc or same-org` |
-| `diskCapacity` | `was REMOVED in rabbitmq 1.2.0 — it was never read by any template and setting it had no effect on disk size. Use volumeset.volume.initialCapacity instead` |
-| `internalAccess.type` unset | `internalAccess.type is required — set it to none, same-gvc or same-org` |
-| `internalAccess.type` not one of the three | `internalAccess.type must be one of: none, same-gvc, same-org` |
-</Warning>
+    ```bash
+    cpln secret reveal RELEASE_NAME-rabbitmq-config -o yaml
+    ```
+  </Step>
+  <Step title="Create the credentials secret">
+    Create it as described in [Prerequisites](#prerequisites), with the same username.
+  </Step>
+  <Step title="Upgrade">
+    Follow [Upgrading from 1.4.0 or Earlier](#upgrading-from-1-4-0-or-earlier). In the saved values, also remove the old keys and set `credentialsSecretName`.
+  </Step>
+  <Step title="Set the password on the broker">
+    The broker keeps its existing user and password. If the old password was `changeMe`, or you put a new one in the secret, set it on the broker as described in [Rotating the Default User](#rotating-the-default-user).
+  </Step>
+</Steps>
 
-To upgrade, create the credentials secret first ([Prerequisites](#prerequisites)), then run the upgrade with `credentialsSecretName` set and the removed keys dropped from your values. The volume set — and with it every queue, message and user — is kept across the upgrade.
+### Upgrading from 1.4.0 or Earlier
+
+Version 2.0.0 moves RabbitMQ from 3.13 to 4.2. Queues, messages and users carry over. Each time the node starts it enables every stable feature flag, including the Khepri metadata store, after which the data cannot run on 3.13 again.
+
+What else changes:
+
+- The default `memory` rises from 250Mi to 512Mi, and RabbitMQ's memory alarm now follows it. If your values set `memory`, raise it to 512Mi or more.
+- Non-durable (transient) queues that are not exclusive are deprecated. They still work in 4.2 and are gone after a restart, including the upgrade. Declare queues durable, or use quorum queues.
+- Classic queue mirroring is removed. It never applied to this single-node broker.
+- The image's `rabbitmqadmin` is version 2, with a new command syntax (`rabbitmqadmin --non-interactive -u USERNAME -p PASSWORD list queues`). Update scripts written for the old one. `rabbitmqctl` and `rabbitmq-diagnostics` are unchanged.
+- Releases on 1.2.0 or earlier get daily volume snapshots. Set `volumeset.snapshots.schedule: ""` to keep them off.
+
+<Steps>
+  <Step title="Check the running broker">
+    RabbitMQ moves to 4.2 only from 3.13 or later with all stable feature flags enabled. Confirm the version is 3.13, then enable the flags:
+
+    ```bash
+    cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME -- rabbitmq-diagnostics server_version
+    cpln workload exec RELEASE_NAME-rabbitmq --gvc GVC_NAME -- rabbitmqctl enable_feature_flag all
+    ```
+  </Step>
+  <Step title="Snapshot the volume">
+    ```bash
+    cpln volumeset snapshot create RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME --snapshot-name before-2-0-0
+    cpln volumeset snapshot get RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME
+    ```
+
+    Wait until its stage is `Completed`.
+  </Step>
+  <Step title="Upgrade">
+    Save the values your release uses:
+
+    ```bash
+    cpln helm get values RELEASE_NAME -o yaml > values.yaml
+    ```
+
+    In `values.yaml`, remove `image.repository` or set it to `rabbitmq:4.2.9-management`, and remove `memory` or set it to 512Mi or more. Then upgrade:
+
+    ```bash
+    cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/rabbitmq \
+      --version 2.0.0 --gvc GVC_NAME -f values.yaml
+    ```
+  </Step>
+</Steps>
+
+To go back to the previous version, find the revision to return to, then stop the workload, restore the snapshot and roll back. Messages written after the snapshot are lost:
+
+```bash
+cpln helm history RELEASE_NAME --gvc GVC_NAME
+cpln workload stop RELEASE_NAME-rabbitmq --gvc GVC_NAME
+cpln volumeset snapshot restore RELEASE_NAME-rabbitmq-vs --gvc GVC_NAME --snapshot-name before-2-0-0 --location LOCATION_NAME --volume-index 0
+cpln helm rollback RELEASE_NAME REVISION --gvc GVC_NAME
+```
 
 ### Scaling and Availability
 
-This template runs one broker node with one replica; there is no clustering or replicas knob. Any upgrade or reschedule restarts the broker — including the first upgrade after an install, even when no value changed — so every connected client sees a short outage. Give your producers and consumers a reconnect policy. Queues, messages and the user database live on the volume set and survive a restart; uninstalling the release deletes them.
+This template runs one broker node with one replica; there is no clustering or replicas knob. An upgrade or reschedule restarts the broker, so every connected client sees a short outage. Give your producers and consumers a reconnect policy. Queues, messages and the user database live on the volume set and survive a restart; uninstalling the release deletes them.
 
 ### Troubleshooting
 
@@ -292,7 +363,7 @@ This template runs one broker node with one replica; there is no clustering or r
     cpln workload get-deployments RELEASE_NAME-rabbitmq --gvc GVC_NAME -o yaml
     ```
 
-    Look for `The secret <name> no longer exists. Workload updates are paused until the secret is added or the reference to the secret removed.` under `status.versions[].message`. Create the secret with that exact name ([Prerequisites](#prerequisites)); the workload recovers on its own after several minutes, or force a redeployment to skip the wait.
+    Look for `The secret <name> no longer exists. Workload updates are paused until the secret is added or the reference to the secret removed.` under `status.versions[].message`. Create the secret with that exact name ([Prerequisites](#prerequisites)); the workload recovers on its own within about 10 minutes, or force a redeployment to skip the wait.
   </Accordion>
   <Accordion title="I changed the secret but the old password still works">
     **Symptom:** the credentials secret was updated (or the release was redeployed with a new secret), yet the broker still accepts the old username and password and rejects the new ones with `401`.
@@ -302,11 +373,18 @@ This template runs one broker node with one replica; there is no clustering or r
     **Fix:** rotate inside the broker with `rabbitmqctl change_password` ([Rotating the Default User](#rotating-the-default-user)), or uninstall and reinstall to start from an empty volume set.
   </Accordion>
   <Accordion title="Upgrade fails at render with 'was REMOVED in rabbitmq 1.2.0'">
-    **Symptom:** `cpln helm upgrade` exits before touching any resource, printing one of the messages in [Upgrading From Earlier Versions](#upgrading-from-earlier-versions).
+    **Symptom:** `cpln helm upgrade` exits before touching any resource, naming a removed key, a missing `credentialsSecretName` or an invalid `internalAccess.type`.
 
     **Cause:** your values still carry a key from 1.1.1 or earlier — `rabbitmq_conf.default_user`, `rabbitmq_conf.default_pass`, any `firewall.*` key or `diskCapacity` — or `credentialsSecretName` / `internalAccess.type` is missing.
 
-    **Fix:** remove the old keys, create the credentials secret, set `credentialsSecretName` and `internalAccess.type`, and run the upgrade again. The running release is unaffected until the render succeeds.
+    **Fix:** remove the old keys, create the credentials secret, set `credentialsSecretName` and `internalAccess.type`, and run the upgrade again ([Upgrading from 1.1.x](#upgrading-from-1-1-x)). The running release is unaffected until the render succeeds.
+  </Accordion>
+  <Accordion title="Publishers hang or are blocked">
+    **Symptom:** publishing stalls while consumers keep working, and the management UI shows a memory alarm.
+
+    **Cause:** the broker is using more than 0.6 of `memory`.
+
+    **Fix:** raise `memory` (keep it at 512Mi or more), or drain the queues with consumers.
   </Accordion>
   <Accordion title="Clients in the GVC cannot connect">
     **Symptom:** a producer or consumer in the same GVC fails to open an AMQP connection, or a workload in another GVC of the same org is refused.
@@ -330,8 +408,11 @@ This template runs one broker node with one replica; there is no clustering or r
 - The default user is written on first boot only — rotate with `rabbitmqctl change_password`, not by editing the secret.
 - The broker is GVC-internal only. Use `cpln port-forward` for the management UI; there is no public endpoint.
 - Single node, single replica: every upgrade or reschedule is a short outage, so give clients a reconnect policy.
-- Definitions can be exported at any time; messages cannot be backed up from a running node, and uninstalling the release deletes the volume set and every message on it.
-- On 1.1.1 or earlier, treat the broker's credentials as compromised and rotate them after upgrading to 1.2.0.
+- Keep `memory` at 512Mi or more, or publishers can be blocked by the memory alarm.
+- A definitions export does not include messages; volume snapshots cover those. Uninstalling the release deletes the volume set and every message on it.
+- Snapshot the volume before upgrading to 2.0.0; the upgraded data cannot run on RabbitMQ 3.13.
+- Never `helm upgrade` a 1.0.0 release; it starts on an empty volume. Install a new release instead.
+- On 1.1.x with the published `changeMe` password, change it on the broker after upgrading.
 
 ## External References
 
