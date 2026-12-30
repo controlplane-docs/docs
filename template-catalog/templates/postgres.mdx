@@ -487,70 +487,67 @@ The `Noncurrent` parts matter only on a versioned bucket, where expiry otherwise
 
 ### Restoring a Backup
 
-Each backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Pick a backup that has a `.manifest.json` next to it. Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
+Each backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Pick a backup that has a `.manifest.json` next to it. Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres 5432:5432 --gvc GVC_NAME` open and `H=127.0.0.1` in place of the internal hostname.
 
-Check the download against its manifest before replaying it (needs `jq`; on macOS use `shasum -a 256` for `sha256sum`). Backups taken before 3.5.0, or by 4.0.0 to 4.1.0, have no manifest; skip the check for those.
+**A replay adds what is missing; it does not roll data back.** It recreates roles, databases and tables that no longer exist. Into a table that still exists it loads nothing (its `COPY` stops at the first row that is already there) or, in a table without a primary key, adds every row a second time, and it resets sequences to their backed-up values. `psql` still exits 0. A backup holds every database on the server, so restore it onto a server without them: stop the applications, download the backup, drop each database it holds, then replay it and read its errors:
 
-```bash
-aws s3 cp "s3://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz" backup.sql.gz
-aws s3 cp "s3://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz.manifest.json" manifest.json
-[ "$(jq -r .sha256 manifest.json)" = "$(sha256sum backup.sql.gz | cut -d' ' -f1)" ] && echo VERIFIED
-```
-
-Then replay the dump:
+Download the backup:
 
 <Tabs>
   <Tab title="AWS S3">
     ```bash
-    export PGPASSWORD="PASSWORD"
-
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
-
-    unset PGPASSWORD
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz" backup.sql.gz
     ```
   </Tab>
   <Tab title="GCS">
     ```bash
-    export PGPASSWORD="PASSWORD"
-
-    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
-
-    unset PGPASSWORD
+    gsutil cp "gs://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz" backup.sql.gz
     ```
   </Tab>
   <Tab title="MinIO">
     ```bash
-    export PGPASSWORD="PASSWORD"
     export AWS_ACCESS_KEY_ID="MINIO_ACCESS_KEY"
     export AWS_SECRET_ACCESS_KEY="MINIO_SECRET_KEY"
     aws configure set default.s3.addressing_style path
 
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - --endpoint-url "http://MINIO_ENDPOINT:9000" \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz" backup.sql.gz --endpoint-url "http://MINIO_ENDPOINT:9000"
 
-    unset PGPASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
     ```
   </Tab>
 </Tabs>
 
-`already exists` errors for the role and database that the server created at first boot are expected; the rest of the script loads normally. Restore into an empty database (a fresh install, or one whose databases you have dropped) to avoid duplicate-object errors on existing tables.
+Check the download against its manifest before replaying it (needs `jq`; on macOS use `shasum -a 256` for `sha256sum`). Backups taken before 3.5.0, or by 4.0.0 to 4.1.0, have no manifest; skip the check for those. With GCS or MinIO, download the manifest the same way as the dump.
+
+```bash
+aws s3 cp "s3://BUCKET_NAME/PREFIX/BACKUP_FILE.sql.gz.manifest.json" manifest.json
+[ "$(jq -r .sha256 manifest.json)" = "$(sha256sum backup.sql.gz | cut -d' ' -f1)" ] && echo VERIFIED
+```
+
+Then drop the databases, replay the dump and check its errors:
+
+```bash
+export PGPASSWORD="PASSWORD"
+H=RELEASE_NAME-postgres.GVC_NAME.cpln.local
+
+# the databases the backup holds
+gunzip -c backup.sql.gz | grep '^CREATE DATABASE'
+
+# once for each database listed
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+# only if you also keep data in the postgres database
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+
+gunzip -c backup.sql.gz \
+  | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
+
+unset PGPASSWORD
+```
+
+The last command prints nothing when the restore is complete: `already exists` errors are for the role the server keeps. Any other error line (`duplicate key value`, `permission denied`) is a part of the dump that was not restored. Every database in the backup returns to its state at the time of the backup.
 
 ### Rotating the Password
 
