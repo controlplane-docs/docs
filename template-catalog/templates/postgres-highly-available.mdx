@@ -1,13 +1,13 @@
 ---
 title: PostgreSQL Highly Available
 icon: /template-catalog/templates/icons/postgresql.png
-description: Patroni-managed PostgreSQL 18 cluster with etcd consensus, automatic failover, optional synchronous replication and an HAProxy leader endpoint in one location, plus optional PgBouncer and logical or WAL-G backups. Deploys into an existing GVC and needs a dictionary credentials secret created first.
-keywords: ['pg ha', 'postgres ha', 'postgres cluster', 'streaming replication', 'leader election', 'rds alternative', 'aurora alternative', 'connection pooler', 'point-in-time recovery', 'patronictl', 'pg_dumpall', 'primary replica', 'database template']
+description: Patroni-managed PostgreSQL 18 cluster with etcd consensus, automatic failover and an HAProxy leader endpoint in one location, plus optional PgBouncer and logical (bucket or volume set) or WAL-G backups. Deploys into an existing GVC and needs a dictionary credentials secret first.
+keywords: ['pg ha', 'postgres ha', 'postgres cluster', 'streaming replication', 'leader election', 'rds alternative', 'aurora alternative', 'connection pooler', 'point-in-time recovery', 'patronictl', 'pg_dumpall', 'database restore', 'capacity ai', 'primary replica', 'database template']
 ---
 
 ## Overview
 
-PostgreSQL Highly Available deploys a multi-member PostgreSQL 18 cluster in one location. Clusters created by an earlier version keep the PostgreSQL major they were created with; see [Upgrading From 2.x](#upgrading-from-2-x). [Patroni](https://patroni.readthedocs.io/) manages the members, elects a leader and fails over automatically when the leader is lost; a dedicated [etcd](/template-catalog/templates/etcd) cluster holds the consensus state. An HAProxy workload gives applications one stable address that always routes to the current leader, and an optional PgBouncer in front of it pools connections. Backups are optional, in two modes: scheduled `pg_dumpall` dumps, or continuous WAL archiving with [WAL-G](https://github.com/wal-g/wal-g).
+PostgreSQL Highly Available deploys a multi-member PostgreSQL 18 cluster in one location. Clusters created by an earlier version keep the PostgreSQL major they were created with; see [Upgrading From 2.x](#upgrading-from-2-x). [Patroni](https://patroni.readthedocs.io/) manages the members, elects a leader and fails over automatically when the leader is lost; a dedicated [etcd](/template-catalog/templates/etcd) cluster holds the consensus state. An HAProxy workload gives applications one stable address that always routes to the current leader, and an optional PgBouncer in front of it pools connections. Backups are optional, in two modes: scheduled `pg_dumpall` dumps to a bucket or a volume set, with a restore job you start on demand, or continuous WAL archiving with [WAL-G](https://github.com/wal-g/wal-g).
 
 Database credentials are **not** template values. The cluster reads its username, password and database name from a [dictionary secret](/guides/create-secret/dictionary) you create before installing, so no password passes through Helm or lands in the release. The template creates no credential secret of its own.
 
@@ -23,18 +23,20 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 | Workload | `RELEASE_NAME-etcd` | Consensus store for leader election (stateful, `etcd.replicas` replicas, TCP `2379`/`2380`); container `etcd` | — |
 | Workload | `RELEASE_NAME-postgres-ha-proxy` | HAProxy routing TCP `5432` to the current leader; health on `8404`, stats on `8405`; container `haproxy` | `proxy.enabled: true` (default), forced on by `pgbouncer.enabled: true` |
 | Workload | `RELEASE_NAME-pgbouncer` | PgBouncer connection pooler in front of HAProxy (TCP `5432`); container `pgbouncer` | `pgbouncer.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job running `pg_dumpall` through HAProxy to S3, GCS or MinIO; container `backup` | `backup.enabled: true` with `backup.mode: logical` |
+| Workload | `RELEASE_NAME-postgres-ha-backup` | Cron job running `pg_dumpall` through HAProxy to S3, GCS, MinIO or a volume set; container `backup` | `backup.enabled: true` with `backup.mode: logical` |
+| Workload | `RELEASE_NAME-postgres-restore` | Suspended cron job that replays a logical backup into the cluster when you start it; container `restore` | `backup.enabled: true` with `backup.mode: logical` |
 | Container | `wal-g-backup` on `RELEASE_NAME-postgres-ha` | Sidecar that takes a WAL-G base backup from the leader every `backup.walg.intervalSeconds` | `backup.enabled: true` with `backup.mode: wal-g` |
 | Volume Set | `RELEASE_NAME-postgres-ha-vs` | One `ext4` general-purpose SSD volume per member holding `PGDATA`; a final snapshot is taken when the volume set is deleted and kept 7 days | Not created when `adopt.volumeset` is set; the adopted volume set is used |
 | Volume Set | `RELEASE_NAME-etcd-vs` | One volume per etcd member | — |
-| Identity | `RELEASE_NAME-postgres-ha-identity` | Shared by the members, proxy, pooler and backup workloads; carries the cloud account binding when backups use AWS or GCP | — |
+| Volume Set | `RELEASE_NAME-postgres-ha-dumps` | Shared volume holding the logical backups; kept on uninstall by default | `backup.enabled: true` with `backup.provider: volume`; not created when `backup.volume.existingVolumeset` is set |
+| Identity | `RELEASE_NAME-postgres-ha-identity` | Shared by the members, proxy, pooler, backup and restore workloads; carries the cloud account binding when backups use AWS or GCP | — |
 | Policy | `RELEASE_NAME-postgres-ha-policy` | Grants the identity `reveal` on the chart's startup-script secrets and on exactly the credential secrets you created | — |
 | Identity, Policy | `RELEASE_NAME-etcd-identity`, `RELEASE_NAME-etcd-policy` | The etcd cluster's own identity and `reveal` grant on its startup script | — |
 | Secret | `RELEASE_NAME-postgres-proxy-startup` | Patroni startup script, mounted into every member | — |
 | Secret | `RELEASE_NAME-patroni-startup` | HAProxy startup script | `proxy.enabled: true` |
 | Secret | `RELEASE_NAME-wal-g-backup-script` | WAL-G sidecar script | — |
 | Secret | `RELEASE_NAME-etcd-startup` | etcd startup script | — |
-| Secret | `RELEASE_NAME-postgres-config` | Non-sensitive backup settings (bucket, region, MinIO endpoint) | `backup.enabled: true` |
+| Secret | `RELEASE_NAME-postgres-config` | Non-sensitive backup settings (bucket, region, MinIO endpoint) | `backup.enabled: true` with a bucket destination |
 
 ## Prerequisites
 
@@ -70,7 +72,7 @@ secret is added or the reference to the secret removed.
 Use `get-deployments` — plain `cpln workload get` has no `versions` key. Creating the missing secret repairs the deployment on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-postgres-ha --gvc GVC_NAME` to skip the wait.
 </Warning>
 
-Backups are optional and need a bucket plus, for AWS or GCP, a Control Plane [cloud account](/guides/create-cloud-account); MinIO backups need a second dictionary secret holding `accessKey` and `secretKey` — see [Backing Up](#backing-up). Nothing else is required for a default install.
+Backups are optional. A [volume set](#volume-set-no-bucket) destination needs nothing first; a bucket destination needs the bucket plus, for AWS or GCP, a Control Plane [cloud account](/guides/create-cloud-account); MinIO backups need a second dictionary secret holding `accessKey` and `secretKey` — see [Backing Up](#backing-up). Nothing else is required for a default install.
 
 ## Installation
 
@@ -78,7 +80,7 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
-  --version 4.0.2 --gvc GVC_NAME \
+  --version 4.1.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=CREDENTIALS_SECRET_NAME
 ```
 
@@ -121,6 +123,8 @@ resources:
   maxCpu: 1
   maxMemory: 2Gi
 
+capacityAI: false # true: the platform sizes each replica from its usage, between the min and max resources above
+
 # Patroni's Prometheus metrics are scraped by the platform automatically on the
 # REST API port — no knob, no exporter. See "Cluster metrics" in the README.
 image: controlplanecorporation/patroni-postgres:0.9 # PostgreSQL 18 for new clusters (bundles 14-18); tags 0.1-0.7 are refused (CVE-2026-103484)
@@ -129,11 +133,12 @@ multiZone: false
 ```
 
 - `replicas` — Number of PostgreSQL members. Keep at least 3 for a cluster that survives the loss of one member; one member is the leader and accepts writes, the others stream from it.
+- `capacityAI` — With `true`, the platform sizes each member between `resources.minCpu` / `resources.minMemory` and the maximums, and the minimum may be far below the maximum. Turning it on or off restarts the members one at a time.
 - `image` — Bundles PostgreSQL 14 to 18. Each member runs the PostgreSQL major of its own data directory, so a new cluster starts on 18 and an existing one stays on the major it was created with. A custom `image` must include that major.
 - `multiZone` — Spread the members across availability zones within the location, when the location supports it.
 
 <Note>
-On a stateful workload the ratio of `maxCpu` to `minCpu` may not exceed 4:1. Raising `maxCpu` without raising `minCpu` can cross that limit and is rejected when the workload is applied.
+With `capacityAI` off, the ratio of `maxCpu` to `minCpu` may not exceed 4:1. Raising `maxCpu` without raising `minCpu` can cross that limit and is rejected when the workload is applied.
 </Note>
 
 ### Synchronous Replication
@@ -248,7 +253,7 @@ internal_access:
 | `same-org` | Every workload in the same org |
 | `workload-list` | Only the workloads listed in `internal_access.workloads` |
 
-While the proxy or PgBouncer is on (the default), `internal_access` governs those two endpoints and the PostgreSQL members are not governed by it: they accept connections only from this release's own workloads (the members, HAProxy, PgBouncer and the logical backup). Clients must connect through the proxy or PgBouncer endpoint, not to `replica-N` directly. With both off, the members are the entry point and `internal_access` applies to them. A change can take from about 30 seconds to 10 minutes to take effect everywhere; re-test before concluding it did not apply.
+While the proxy or PgBouncer is on (the default), `internal_access` governs those two endpoints and the PostgreSQL members are not governed by it: they accept connections only from this release's own workloads (the members, HAProxy, PgBouncer, the logical backup and the restore job). Clients must connect through the proxy or PgBouncer endpoint, not to `replica-N` directly. With both off, the members are the entry point and `internal_access` applies to them. A change can take from about 30 seconds to 10 minutes to take effect everywhere; re-test before concluding it did not apply.
 
 With `workload-list`, list only your own client workloads. The release's own workloads are added for you.
 
@@ -353,9 +358,9 @@ PgBouncer autoscales on requests per second between `minReplicas` and `maxReplic
 
 ### Backup
 
-Two modes share the same provider settings. `logical` runs a cron workload that dumps every database and role with `pg_dumpall` through HAProxy; `wal-g` adds a sidecar to each member that archives WAL continuously and takes a base backup from the leader every `backup.walg.intervalSeconds`. Each provider's bucket, cloud account and policy steps are under [Backing Up](#backing-up).
+Two modes share the same provider settings. `logical` runs a cron workload that dumps every database and role with `pg_dumpall` through HAProxy; `wal-g` adds a sidecar to each member that archives WAL continuously and takes a base backup from the leader every `backup.walg.intervalSeconds`. `backup.provider` picks the destination: `aws`, `gcp`, `minio`, or `volume` (`logical` only). `backup.retention` applies to `volume` only. Each destination's steps are under [Backing Up](#backing-up).
 
-The logical backup image runs `pg_dumpall`, which refuses a server newer than itself: the default `18.2.0` tag backs up PostgreSQL 17 and 18 clusters, while a `17.x.x` tag cannot back up a PostgreSQL 18 cluster.
+The logical backup image (`backup.logical.image`) runs `pg_dumpall`, which refuses a server newer than itself: the default `18.5.0` tag backs up PostgreSQL 17 and 18 clusters, while a `17.x.x` tag cannot back up a PostgreSQL 18 cluster. The volume set destination and the restore job need tag `18.5.0` or later (`17.3.0` or later on the 17 line).
 
 ```yaml
 backup:
@@ -366,13 +371,13 @@ backup:
     memory: 512Mi # 128Mi OOMKills wal-g mid-backup (exitCode 137) and silently produces no base backup
 
   logical: # logical backup settings
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.2.0 # backs up PostgreSQL 17 and 18 clusters
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.5.0 # backs up PostgreSQL 17 and 18 clusters
     schedule: "0 2 * * *" # cron schedule, default is daily at 2am UTC
 
   walg: # wal-g backup settings
     intervalSeconds: 21600 # interval in seconds between backups, default is every 6 hours
-    # Create this cluster from another release's WAL-G backups instead of an empty database
-    # (see Restoring Backup). Applies only when the cluster is first created.
+    # Create this cluster from another release's WAL-G backups instead of an empty database (README:
+    # Restoring Backup). Applies only when the cluster is first created, so install a NEW release with it.
     restore:
       enabled: false
       fromPrefix: "" # the backed-up release's prefix in the same bucket; must differ from this release's prefix
@@ -380,7 +385,7 @@ backup:
       targetTime: "" # optional point in time to stop at, e.g. "2026-11-23 15:30:00+00"; empty replays all WAL
 
   # storage settings are applied to whichever mode is enabled
-  provider: aws # Options: aws, gcp, or minio
+  provider: aws # Options: aws, gcp, minio, or volume (volume: logical mode only)
 
   aws:
     bucket: pg-ha-backup-bucket
@@ -401,11 +406,21 @@ backup:
     # secret holding `accessKey` and `secretKey`. See Backup setup in the README.
     credentialsSecretName: my-postgres-ha-minio-credentials
     prefix: postgres/backups # folder name where your backups will be stored
+
+  volume: # Backup to a shared volume set in this GVC: no bucket, cloud account or credential. Logical mode only.
+    capacity: 10 # GiB, the size of the dump volume set; a full volume fails the backup
+    keepOnUninstall: true # keep the dump volume set (and its backups) when the release is uninstalled
+    existingVolumeset: "" # mount this volume set instead of creating one, e.g. one kept from an earlier release
+
+  retention: # provider volume only: the backup job deletes old verified backups after each backup
+    keepDaily: 7 # keep the newest backup of each of the last N days that have one
+    keepWeekly: 4 # and the newest of each of the last N weeks that have one
+    maxAgeHours: 36 # delete nothing when the newest verified backup is older than this
 ```
 
 | Mode | What is written | Restores to |
 |------|-------------|---|
-| `logical` | One `postgres-TIMESTAMP.sql.gz` object per run of `backup.logical.schedule` | A PostgreSQL 17 or 18 server, by replaying the SQL |
+| `logical` | One `postgres-TIMESTAMP.sql.gz` file and its manifest per run of `backup.logical.schedule` | A PostgreSQL 17 or 18 server, by replaying the SQL |
 | `wal-g` | Continuous WAL segments (`archive_timeout` 60 s, zstd) plus a base backup every `backup.walg.intervalSeconds` | A new release, to a base backup or a point in time; see [Restoring a Backup](#restoring-a-backup) |
 
 ## Connecting
@@ -481,9 +496,9 @@ Worth alerting on: `patroni_primary` summing to anything other than `1` across t
 
 ### Backing Up
 
-Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.mode` and a `backup.provider`, and complete that provider's setup below first.
+Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.mode` and a `backup.provider`, and complete that destination's setup below first.
 
-- **`logical`** — `RELEASE_NAME-postgres-ha-backup` runs on `backup.logical.schedule`, connects through HAProxy with the `username` and `password` from your credentials secret, and uploads `postgres-TIMESTAMP.sql.gz` under `backup.PROVIDER.prefix`. HAProxy must be enabled.
+- **`logical`** — `RELEASE_NAME-postgres-ha-backup` runs on `backup.logical.schedule`, connects through HAProxy with the `username` and `password` from your credentials secret, and writes `postgres-TIMESTAMP.sql.gz` under `backup.PROVIDER.prefix`, or to the [volume set](#volume-set-no-bucket). HAProxy must be enabled. Each dump is checked while it is written, and once the stored copy is verified the job writes `postgres-TIMESTAMP.sql.gz.manifest.json` next to it.
 - **`wal-g`** — every member gets a `wal-g-backup` sidecar and PostgreSQL archives each WAL segment to the bucket as it completes (`archive_timeout` 60 s). The sidecar on whichever member is the leader takes a base backup every `backup.walg.intervalSeconds`, retrying every minute until one succeeds — including right after a failover. WAL archiving on its own cannot restore a cluster; it replays *from* a base backup. Confirm one exists before relying on this mode:
 
   ```bash
@@ -493,12 +508,12 @@ Backups are off by default. Enable them with `backup.enabled: true`, pick a `bac
   The sidecar does not prune old backups; manage retention in the bucket.
 
 <Warning>
-**A zero-length `logical` backup object is a failed run, not a backup.** If `pg_dumpall` cannot reach the cluster, the upload still writes a tiny empty gzip under a normal-looking timestamped name and the job exits non-zero. Check the object size before restoring from it — a real dump is kilobytes at minimum. Keep `backup.resources.memory` at the shipped `512Mi` or above in `wal-g` mode: at `128Mi` the sidecar is OOM-killed mid-backup (`exitCode 137`) and produces no base backup.
+**A `logical` backup without a manifest is not a backup.** A failed run exits non-zero, logs `Backup FAILED` and writes no manifest. Keep `backup.resources.memory` at the shipped `512Mi` or above in `wal-g` mode: at `128Mi` the sidecar is OOM-killed mid-backup (`exitCode 137`) and produces no base backup.
 </Warning>
 
 #### Backup Prerequisites
 
-Complete the steps for your provider before enabling backups.
+Complete the steps for your bucket provider before enabling backups. The [volume set](#volume-set-no-bucket) destination needs none.
 
 #### AWS S3
 
@@ -563,9 +578,44 @@ cpln secret create-dictionary --name MINIO_CREDENTIALS_SECRET_NAME \
 
 The policy this template creates grants the identity `reveal` on this secret as well as the database credentials secret. If the secret does not exist at install time the deployment wedges exactly as described in [Prerequisites](#prerequisites).
 
+#### Volume Set (No Bucket)
+
+With `backup.provider: volume` the dumps go to a shared volume set in the same GVC, `RELEASE_NAME-postgres-ha-dumps`, which the template creates. There is nothing to create first: no bucket, cloud account or credential is involved, and the backup job has no outbound internet access. It works with `backup.mode: logical` only; the chart refuses it with `wal-g`.
+
+```yaml
+backup:
+  enabled: true
+  mode: logical
+  provider: volume
+  volume:
+    capacity: 10
+```
+
+The backup job writes each dump and its manifest to the folder `RELEASE_NAME-postgres-ha` on the volume.
+
+- **The backup job deletes old backups itself.** After each backup it keeps the newest verified backup of each of the `backup.retention.keepDaily` most recent days that have one, and of each of the `keepWeekly` most recent weeks, and deletes the other verified backups. It is always on, with no dry run and no separate cleanup job. Nothing is deleted until the backups cover `keepDaily` days, or when the newest verified backup is older than `maxAgeHours`.
+- **Size it for the backups you keep.** With the defaults that is up to 11 dumps. Each run logs `Volume usage:` and warns from 80%. A full volume refuses the write, and the backup fails without leaving a partial dump.
+- **Grow a volume with the CLI.** Raising `backup.volume.capacity` alone only sizes a new volume, so expand the existing one (size in GiB) and set the value to the same number:
+
+```bash
+cpln volumeset expand RELEASE_NAME-postgres-ha-dumps --gvc GVC_NAME --new-size 20 --location LOCATION_NAME --volume-index 0
+```
+
+- **The volume set outlives the release.** With `backup.volume.keepOnUninstall: true` (the default), `helm uninstall` leaves it in the GVC, and it is billed until you delete it:
+
+```bash
+cpln volumeset delete RELEASE_NAME-postgres-ha-dumps --gvc GVC_NAME
+```
+
+- **Reuse a volume set with `backup.volume.existingVolumeset`.** The template then creates none and mounts the one you name. Use it to install again after an uninstall (an install under the same release name fails while the kept volume set exists, unless you set this), and to [restore another release's backups](#with-the-restore-job) into a new one. A release never deletes a volume set it mounts this way.
+
+<Warning>
+**A bucket is the safer place for production backups.** Deleting the GVC deletes the volume set and every dump on it, the volume takes no snapshots, and nothing stops a job that mounts it from deleting dumps. A BYOK location needs shared storage set up before it can hold a shared volume set. WAL-G and point-in-time recovery need a bucket.
+</Warning>
+
 #### Backup retention
 
-The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
+With `backup.provider: volume` the backup job prunes old backups itself (see [Volume Set (No Bucket)](#volume-set-no-bucket)). The rest of this section is for buckets, where the backup job only uploads and never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
 
 In `wal-g` mode (`backup.mode: wal-g`), a restore needs the newest full base backup plus the WAL files written after it, all under the same prefix and never rewritten. Older base backups and the WAL before them are not needed, so the same rule is safe as long as the window is longer than two base-backup intervals (`backup.walg.intervalSeconds`). If base backups stop while WAL archiving continues, the rule eventually expires the last base backup, so check that new `basebackups_005/` entries keep appearing.
 
@@ -605,6 +655,51 @@ Lifecycle rules run in the background; objects are removed within about a day of
 ### Restoring a Backup
 
 #### Logical
+
+Each logical backup is checked while it is written, and once the stored copy is verified the job writes `BACKUP_FILE.sql.gz.manifest.json` next to it. Restore a backup that has a manifest: a dump without one is a failed run, or was taken by a version before 4.1.0. Restore with the job the release includes, or replay a dump by hand.
+
+#### With the Restore Job
+
+With `backup.mode: logical`, on every destination, the release has a suspended cron workload, `RELEASE_NAME-postgres-restore`. It never runs on its own. Start it to replay a backup into this cluster through HAProxy, so into the leader, then read the result and the log:
+
+```bash
+cpln workload cron start RELEASE_NAME-postgres-restore --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron get RELEASE_NAME-postgres-restore --gvc GVC_NAME
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres-restore"} |= "RESTORE"' --limit 50 --since 30m
+```
+
+The job picks the newest verified backup, reads it in full and compares its size and checksum with the manifest, and only then replays it. The run is `Successful` and the log ends with `RESTORE COMPLETE` when the replay finished; otherwise the last line is `RESTORE FAILED:` with the reason. A replay that fails part way leaves the cluster partly restored: fix the cause and restore into an empty one. The replicas receive the restored data through streaming replication.
+
+- **It restores into an empty cluster.** A target that already holds tables is refused. Restore into a new release, or drop the databases first (see [By Hand](#by-hand)).
+- **The superuser and the replication role `repl` keep this release's password.** Every other role comes back with the password it had when the backup was taken.
+- **A backup restores into the same PostgreSQL major or a newer one.** A dump from a newer major is refused.
+- **On a bucket, give each release its own `prefix`.** The job takes the newest verified backup under the prefix, whichever release wrote it.
+
+Add `--env NAME=VALUE` to the `cron start` command to change what is restored:
+
+| Variable | Use |
+|---|---|
+| `RESTORE_DUMP` | The backup to restore, by file name, such as `postgres-TIMESTAMP.sql.gz`. Default: the newest verified backup. |
+| `RESTORE_FROM` | Read another release's backups: `OLD_RELEASE-postgres-ha` on a dump volume set this release mounts, or another `prefix` in the same bucket. |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a backup that has no manifest (taken by a version before 4.1.0). It must still be a complete dump. The job never picks a backup without a manifest by itself. |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays over a cluster that holds tables. Existing tables are not rolled back; expect errors. |
+
+**Restore another release's volume backups into a new release** (after an uninstall, or to move to a new cluster). Install the new release with the old dump volume set, wait until every member is ready, then start its restore job with the old release's folder:
+
+```bash
+cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
+  --version 4.1.0 --gvc GVC_NAME \
+  --set config.credentialsSecretName=CREDENTIALS_SECRET_NAME \
+  --set backup.enabled=true --set backup.mode=logical --set backup.provider=volume \
+  --set backup.volume.existingVolumeset=OLD_RELEASE-postgres-ha-dumps
+
+cpln workload cron start NEW_RELEASE-postgres-restore --gvc GVC_NAME --location LOCATION_NAME \
+  --env RESTORE_FROM=OLD_RELEASE-postgres-ha
+```
+
+The new release then writes its own backups to its own folder on the same volume set, and its retention never deletes the old release's dumps.
+
+#### By Hand
 
 Each backup is a gzip-compressed `pg_dumpall` script that restores into a PostgreSQL 17 or 18 cluster. Use `psql` 18, or 17.6 or later: dumps contain `\restrict` lines that older `psql` releases reject (the `patroni-postgres:0.9` image's `psql` qualifies). It is restored by connecting **through HAProxy** to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains, and HAProxy guarantees the writes land on the leader. Run the commands from a client that can reach both the bucket and the cluster — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres-ha-proxy 5432:5432 --gvc GVC_NAME` open and `H=127.0.0.1` in place of the internal hostname.
 
@@ -691,7 +786,7 @@ A WAL-G restore creates a new cluster from the backups: you install a second rel
 
    ```bash
    cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
-     --version 4.0.2 --gvc GVC_NAME -f restore-values.yaml
+     --version 4.1.0 --gvc GVC_NAME -f restore-values.yaml
    ```
 
    The first member restores and promotes, on the PostgreSQL major the backup was taken on; the others copy it from that member. The restore setting is used only when the cluster is created, so later upgrades of the new release ignore it.
@@ -735,7 +830,7 @@ A single PostgreSQL workload whose data is on a volume set (`ext4` or `xfs`) in 
 
     ```bash
     cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-highly-available \
-      --version 4.0.2 --gvc GVC_NAME \
+      --version 4.1.0 --gvc GVC_NAME \
       --set config.credentialsSecretName=CREDENTIALS_SECRET_NAME -f adopt-values.yaml
     ```
 
@@ -858,7 +953,7 @@ ALTER EXTENSION vector UPDATE;
 
 ### Upgrading From 2.x
 
-New clusters run PostgreSQL 18, but an existing cluster keeps the PostgreSQL major it was created with (17). The `0.9` image bundles PostgreSQL 14 to 18 and each member runs the major of its data directory; a member with an empty volume that joins an existing cluster takes the major the running members report. The upgrade moves 17 clusters to the latest 17 minor release and changes the default logical backup image to the `18.2.0` tag, which backs up 17 clusters too. The upgrade also removes the `cpln-connector` policy from the backup identity, which a backup does not need; no action is required.
+New clusters run PostgreSQL 18, but an existing cluster keeps the PostgreSQL major it was created with (17). The `0.9` image bundles PostgreSQL 14 to 18 and each member runs the major of its data directory; a member with an empty volume that joins an existing cluster takes the major the running members report. The upgrade moves 17 clusters to the latest 17 minor release and changes the default logical backup image to an 18 tag, which backs up 17 clusters too. The upgrade also removes the `cpln-connector` policy from the backup identity, which a backup does not need; no action is required.
 
 To move an existing cluster to PostgreSQL 18, see [Upgrading an Existing Cluster to PostgreSQL 18](#upgrading-an-existing-cluster-to-postgresql-18).
 
@@ -912,6 +1007,15 @@ Version 4.0.0 closes the cluster's internals to everything outside the release; 
 - **Daily snapshots of the etcd volumes turn on** when upgrading from 3.1.0 or earlier. Set `etcd.volumeset.snapshots.schedule: ""` to keep them off.
 
 A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
+
+### Upgrading From 4.0.x
+
+Version 4.1.0 adds the volume set destination, the restore job and `capacityAI`. With the default values it deploys what 4.0.2 does. If backups are in `logical` mode:
+
+- The default backup image moves to `postgres-backup:18.5.0`, which verifies each dump and writes a manifest next to it. If your values pin `backup.logical.image` to an older tag, change it: the restore job needs `18.5.0` or later (`17.3.0` or later on the 17 line).
+- The release gains the suspended restore job `RELEASE_NAME-postgres-restore`.
+
+WAL-G backups are unchanged.
 
 ### Scaling and Availability
 
@@ -993,12 +1097,24 @@ A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
 
     **Fix:** set `backup.resources.memory` to at least the shipped `512Mi` and upgrade. The sidecar retries every minute, so a base backup appears shortly after it has enough memory.
   </Accordion>
+  <Accordion title="A backup to the volume set fails with Disk quota exceeded">
+    **Cause:** the dump volume is full. The job log is `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres-ha-backup"}' --limit 50 --since 24h`.
+
+    **Fix:** expand the volume set and set `backup.volume.capacity` to the same number, or keep fewer backups with `backup.retention`; see [Volume Set (No Bucket)](#volume-set-no-bucket).
+  </Accordion>
+  <Accordion title="The restore job ends with RESTORE FAILED no verified backup">
+    **Symptom:** the log ends with `RESTORE FAILED: no verified backup in` followed by the folder the job read.
+
+    **Cause:** that folder holds no dump with a manifest: the backup job has not finished yet, or the backups are in another folder, such as another release's.
+
+    **Fix:** wait for the backup run to read `Successful` in `cpln workload cron get`, or name the folder with `--env RESTORE_FROM=OLD_RELEASE-postgres-ha`.
+  </Accordion>
   <Accordion title="Apply rejected with 'The ratio between cpu and minCpu must be less than 4:1'">
     **Symptom:** an install or upgrade fails and the member workload is not created or updated.
 
-    **Cause:** `resources.maxCpu` is more than four times `resources.minCpu`, which the platform rejects on a stateful workload.
+    **Cause:** `resources.maxCpu` is more than four times `resources.minCpu` with `capacityAI` off, which the platform rejects on a stateful workload.
 
-    **Fix:** raise `resources.minCpu` or lower `resources.maxCpu` so the ratio is at most 4:1.
+    **Fix:** raise `resources.minCpu` or lower `resources.maxCpu` so the ratio is at most 4:1, or set `capacityAI: true`.
   </Accordion>
 </AccordionGroup>
 
@@ -1013,11 +1129,13 @@ A firewall change takes from about 30 seconds to 10 minutes to apply everywhere.
 - **Do not change `etcd.tuning` to disable compaction** — an uncompacted etcd takes the whole cluster read-only months later.
 - **With `workload-list` access, list only your client workloads**; the release's own workloads are added for you.
 - **Confirm a `wal-g` base backup exists** with `wal-g backup-list` before relying on that mode; WAL alone cannot be restored.
-- **A restore creates a new release**, for both modes: see [Restoring a Backup](#restoring-a-backup).
+- **A `logical` restore needs an empty cluster, and a WAL-G restore creates a new release**: see [Restoring a Backup](#restoring-a-backup).
+- **Turning `capacityAI` on or off restarts the members**, one at a time.
+- **The dump volume set of `backup.provider: volume` is kept on uninstall by default and keeps being billed** until you delete it.
 - **`walLevel` sets `wal_level` only when the cluster is created** — on an existing release follow [WAL Level and Logical Replication](#wal-level-and-logical-replication).
 - **An existing cluster stays on the PostgreSQL major it was created with**; moving to 18 is a copy into a new release, see [Upgrading an Existing Cluster to PostgreSQL 18](#upgrading-an-existing-cluster-to-postgresql-18).
 - **An adopted volume set is never deleted by the chart** and its settings stay yours; see [Adopting an Existing Database](#adopting-an-existing-database).
-- **`cpln helm uninstall` deletes the volume sets the chart created** (both, unless you adopted one) and the data with them. Your credentials secrets are yours and are left alone.
+- **`cpln helm uninstall` deletes the data volume sets the chart created** (PostgreSQL and etcd, unless you adopted one) and the data with them. Your credentials secrets are yours and are left alone.
 - **Upgrading from 2.4.x is a breaking change** — the removed keys stop the upgrade rather than resetting a password. See [Upgrading From 2.4.x](#upgrading-from-2-4-x).
 
 ## External References
