@@ -1,13 +1,13 @@
 ---
 title: QSCS
 icon: /template-catalog/templates/icons/qscs.png
-description: Deploy QSCS, a self-hosted CDN and HTTP edge cache from Spook Systems, on Control Plane. Nodes in the locations you list form one replicated cluster in front of your origin, with optional visitor sign-in. Proprietary; production use needs an Enterprise license. Needs an existing GVC.
-keywords: ['qscs', 'cdn', 'self-hosted cdn', 'edge cache', 'http cache', 'cloudflare alternative', 'cloudfront alternative', 'fastly alternative', 'varnish alternative', 'multi-location cache', 'spook systems']
+description: Deploy QSCS, a self-hosted CDN and edge cache from Spook Systems. Replicated nodes in the locations you list front one or more sites, with optional sign-in and standby failover. Proprietary; production use needs an Enterprise license. Needs an existing GVC and an origin.
+keywords: ['qscs', 'cdn', 'self-hosted cdn', 'edge cache', 'http cache', 'cloudflare alternative', 'cloudfront alternative', 'fastly alternative', 'varnish alternative', 'multi-location cache', 'origin failover', 'identity gate', 'spook systems']
 ---
 
 ## Overview
 
-QSCS (QSCSCore, by Spook Systems) is a self-hosted CDN: an HTTP edge cache that sits in front of your application, serves its responses from nodes in the locations you choose, and replicates the cache between them. This template runs one QSCS node per entry in `initialLocation` and `additionalNodes` and joins them into one cluster automatically. The first replica in `initialLocation` creates the cluster and becomes the master; every other node joins it as a thin node that serves from its local cache and fetches misses through the master. By default the first node enrolls the others itself, with no vendor account. With `instantAuth: true`, visitors must [sign in](#sign-in-with-instantauth) before any page is served.
+QSCS (QSCSCore, by Spook Systems) is a self-hosted CDN: an HTTP edge cache that sits in front of your applications, serves their responses from nodes in the locations you choose, and replicates the cache between them. This template runs one QSCS node per entry in `initialLocation` and `additionalNodes` and joins them into one cluster automatically. The first replica in `initialLocation` creates the cluster and becomes the master; every other node joins it as a thin node that serves from its local cache and fetches misses through the master. One cluster can serve [several sites](#more-sites-and-routing), and a site can have its own primary and standby node. By default the first node enrolls the others itself, with no vendor account. Visitor [sign-in](#sign-in) is optional, with accounts held either by QSCS or by your application.
 
 <Warning>
 QSCS is proprietary, closed-source software. It is free for development and testing; production use requires an Enterprise license from Spook Systems. See their [pricing page](https://spooksystems.io/pricing/).
@@ -30,10 +30,16 @@ The template creates no identity, policy or secret and has no admin UI; the vend
 
 <Steps>
   <Step title="An origin">
-    An application reachable over HTTP or HTTPS at a public address. Set `origin` to its URL or `host[:port]` (a bare host means HTTP), without a path. A workload's internal `*.cpln.local` name does not work as an origin; use its public endpoint.
+    An application reachable over HTTP or HTTPS from the QSCS nodes. Set `origin` to its URL or `host[:port]` (a bare host means HTTP), without a path. Private addresses, including a workload's internal `*.cpln.local` name, also need [`allowPrivateBackend: true`](#private-and-internal-origins).
   </Step>
   <Step title="An existing GVC with the node locations">
     The GVC must include `initialLocation` and every entry of `additionalNodes`, and those locations need `linux/amd64` capacity (the image is amd64 only). Set `initialLocation` to one of them.
+  </Step>
+  <Step title="A domain for each custom hostname">
+    Needed only when you set `frontend` or add sites: every hostname needs a Control Plane [domain](/reference/domain) that routes to this workload. With `frontend` empty, the workload's generated endpoint serves one site.
+  </Step>
+  <Step title="A sign-in verifier for Identity Gate">
+    Needed only with `identityGate: true`: an endpoint of yours that checks usernames and passwords. See [Sign-in with Identity Gate](#sign-in-with-identity-gate).
   </Step>
 </Steps>
 
@@ -43,7 +49,7 @@ Install into your GVC with the required values `origin` and `initialLocation`:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/qscs \
-  --version 1.1.0 --gvc GVC_NAME \
+  --version 1.2.0 --gvc GVC_NAME \
   --set origin=https://origin.example.com \
   --set initialLocation=aws-eu-central-1
 ```
@@ -70,6 +76,8 @@ cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/qscs \
     </Card>
 </CardGroup>
 
+The [sites and routes](#more-sites-and-routing) of a cluster are fixed at its first start, so put them in your values before you install. The console form does not include `allowPrivateBackend`, `identityGate` or `identityAuthUrl`; set those in the values YAML.
+
 ## Configuration
 
 ### Origin
@@ -79,9 +87,23 @@ origin: https://origin.example.com # REQUIRED: your application, as an http(s) U
 frontend: "" # public hostname visitors use; empty = this workload's generated endpoint
 upstream: "" # Host header sent to the origin; empty = the origin's own host
 requestTimeoutSeconds: 60 # longest a single response may take end to end, 1-600; raise it for large files from a slow origin
+allowPrivateBackend: "" # empty = keep policy (public by default). Set true for a trusted private origin, false to block private addresses
 ```
 
 A custom `frontend` hostname also needs a Control Plane [domain](/reference/domain) routed to this workload. When you change `origin` or `upstream` on a running release, check the result with a URL that was not requested before: nodes keep saved responses across restarts until their cache lifetime ends.
+
+### Private and Internal Origins
+
+Private addresses are refused unless the site allows them. To put QSCS in front of a workload on its internal name, set:
+
+```yaml
+origin: http://WORKLOAD_NAME.GVC_NAME.cpln.local:8080
+allowPrivateBackend: true
+```
+
+- Use the fully qualified internal name, with the port your application listens on.
+- The origin workload's [firewall](/reference/workload/firewall) must allow internal traffic from the `RELEASE_NAME-qscs` workload.
+- The top-level `allowPrivateBackend` applies to the first site. Each entry of `additionalOrigins` has its own `allowPrivateBackend` key.
 
 ### Nodes
 
@@ -97,16 +119,82 @@ initialLocation: aws-us-east-1
 additionalNodes: [aws-us-west-2]
 ```
 
+### More Sites and Routing
+
+```yaml
+additionalOrigins: [] # more sites on the same cluster: frontend (hostname), origin, optional upstream and allowPrivateBackend
+originRoutes: [] # per site: origin (its hostname), primary and optional fallback node as location/number
+```
+
+`additionalOrigins` serves more applications from the same cluster, each on its own hostname. `originRoutes` gives a site its own primary node, which fetches it from the origin, and optionally a standby node that takes over according to the route's [failover policy](#failover-policy):
+
+```yaml
+frontend: www.example.com
+origin: https://www-origin.example.com
+initialLocation: aws-eu-central-1
+additionalNodes: [aws-us-east-1, aws-us-east-1]
+additionalOrigins:
+  - frontend: api.example.com
+    origin: https://api-origin.example.com
+originRoutes:
+  - origin: api.example.com
+    primary: aws-us-east-1/0
+    fallback: aws-us-east-1/1
+    healthcheck_uri: /ready
+```
+
+<Warning>
+QSCS reads both lists only when the cluster first starts. Decide them before you install; a later upgrade that changes them has no effect. With additional sites, the first site's `origin`, `frontend` and `upstream` are fixed the same way. To change any of these, install a new release.
+</Warning>
+
+- Both lists need `localEnrollment: true`.
+- With additional sites or routes, set `frontend` to the first site's hostname. Every hostname needs a Control Plane [domain](/reference/domain) that routes to this workload.
+- A node is written `location/number`, counting from 0 within a location in the order the nodes are listed. The first node is number 0 of `initialLocation`, and node `LOCATION_NAME/1` is the replica `RELEASE_NAME-qscs-1` in that location.
+- A standby needs at least three nodes in the cluster.
+- A site without a route is served by every node through the first node. A request for a hostname that is not configured gets a plain `ok` page.
+
+Each entry of `additionalOrigins` takes these keys:
+
+| Key | Meaning |
+|---|---|
+| `frontend` | Required. Lowercase public hostname of the site, different from every other site |
+| `origin` | Required. The site's application, in the same form as the top-level `origin` |
+| `upstream` | Host header sent to the origin; defaults to the origin's own host |
+| `allowPrivateBackend` | `true` to allow a private or internal origin |
+
+Each entry of `originRoutes` takes these keys:
+
+| Key | Meaning |
+|---|---|
+| `origin` | Required. The hostname of a configured site |
+| `primary` | Required. The node that fetches the site, as `location/number` |
+| `fallback` | Standby node, different from the primary |
+| `healthcheck_uri` | Path on the origin that is requested to judge whether the site is healthy |
+| `expected_status` | Status the health check must return; 200 when omitted |
+| `failover_policy` | `automatic`, `fenced` or `manual`; needs `fallback` |
+| `fallback_backend` | A different origin for the standby; needs `fallback` |
+| `fallback_host` | Host header sent to `fallback_backend`; defaults to its own host |
+
+#### Failover Policy
+
+| Policy | When the standby takes over |
+|---|---|
+| `automatic` | On a failed health check, with no operator action |
+| `fenced` | After you [confirm on the standby](#confirming-a-failover) that the old origin is isolated |
+| `manual` | After you [approve the promotion](#confirming-a-failover) on the standby, each time |
+
+When `failover_policy` is omitted, the route is `automatic` if primary and standby share one origin, and `fenced` if the standby has its own `fallback_backend` or the origin is a loopback address. Set `automatic` with a separate standby origin only when your application itself prevents the two origins from accepting conflicting writes, because a health check cannot prove the old one has stopped.
+
 ### Image and Resources
 
 ```yaml
-image: docker.io/spooksystems/qscs:4.3.69@sha256:16d8a56d69429d78a6f69e44c5fb874f4e5900fbedc34ced1e16a4f44c424b6f
+image: docker.io/spooksystems/qscs:4.3.70@sha256:3626fbf1d26ddbab210c522660d3503fc89bdf3e088f5647a41c1a18008f8f9b
 resources:
   cpu: 500m # per node
   memory: 512Mi # per node; size for response sizes and cached state
 ```
 
-Local enrollment and InstantAuth need this exact image digest; a registry mirror of the same digest also works.
+Local enrollment, sign-in and `allowPrivateBackend` need this exact image digest; a registry mirror of the same digest also works.
 
 ### Enrollment and Telemetry
 
@@ -119,13 +207,22 @@ telemetryEnabled: false # true = send telemetry and node inventory to Spook Syst
 - **Hosted enrollment** (`false`): nodes enroll with `spooksystems.org` at install and when a node is added. Choose it at install if you want to manage the deployment from the Spook Systems control panel after [claiming](#claiming-the-deployment) it.
 - **Telemetry** is off by default. When it is on, nodes report to Spook Systems, and the control panel can show live node health. On a locally enrolled cluster the reports include visitor IP addresses and request paths, and the inventory includes node and origin addresses.
 
-### Sign-in with InstantAuth
+### Sign-in
 
 ```yaml
 instantAuth: false # set at install only. true = visitors must sign in before any page is served; add readers after install (README)
+identityGate: false # single origin only. Use the application's own verifier instead of InstantAuth
+identityAuthUrl: "" # required with identityGate, e.g. https://auth.example.com/verify
 ```
 
-With `instantAuth: true`, every node shows a sign-in page and serves nothing from the origin until the visitor signs in. The first node holds the reader directory, and a new install has no readers.
+- Choose sign-in at install, and set at most one of the two methods.
+- Sign-in works for a cluster with one site: leave `additionalOrigins` empty.
+- A route for a signed-in site needs both a primary and a standby, on at least three nodes.
+- Restrict direct access to the origin so visitors cannot go around the sign-in.
+
+### Sign-in with InstantAuth
+
+With `instantAuth: true`, QSCS shows its own sign-in page and keeps the reader list. Every node serves nothing from the origin until the visitor signs in. The first node holds the reader directory, and a new install has no readers.
 
 Add a reader on the first node. Use your `initialLocation` as `LOCATION_NAME`, and use the hostname listed under `Origins` in `qscs status` (the hostname of the public URL) as `FRONTEND_HOST`. The password is read from standard input and must be at least 12 characters:
 
@@ -141,7 +238,28 @@ cpln workload exec RELEASE_NAME-qscs --gvc GVC_NAME --location LOCATION_NAME --r
   qscs instant-auth user list FRONTEND_HOST
 ```
 
-Signed-in readers change their password or sign out at `/.qscs/instant-auth/`. Restrict direct access to the origin so visitors cannot go around the sign-in. For two-factor sign-in and path-level rules, see [InstantAuth setup](https://spooksystems.io/documentation/instantauth/).
+Signed-in readers change their password or sign out at `/.qscs/instant-auth/`. For two-factor sign-in and path-level rules, see [InstantAuth setup](https://spooksystems.io/documentation/instantauth/).
+
+### Sign-in with Identity Gate
+
+With `identityGate: true`, your application checks the username and password against its own accounts, and QSCS has no sign-in page of its own:
+
+```yaml
+identityGate: true
+identityAuthUrl: https://auth.example.com/verify
+```
+
+- The root page `/` stays public so your sign-in form can load. Every other path answers `401` until the visitor signs in.
+- Your form signs in through the QSCS browser helper, `/.qscs/helpers/client.js`, which is added to HTML pages while `browserNavigation` is `true`. The [Identity Gate guide](https://spooksystems.io/documentation/gated-identity/) describes the helper calls and the account endpoint your application provides.
+- `identityAuthUrl` is an `https://` URL (`http://` is accepted only for loopback).
+
+For each sign-in, QSCS sends a `POST` to `identityAuthUrl` with this JSON body:
+
+```json
+{"uuid": "...", "origin": "SITE_HOSTNAME", "credentials": "USERNAME:PASSWORD"}
+```
+
+Answer with status `200` and either `{"authenticated": true, "subject": "STABLE_ACCOUNT_ID"}` or `{"authenticated": false}`.
 
 ### Behavior
 
@@ -184,7 +302,7 @@ volumeset:
 |---|---|
 | Public URL | `status.canonicalEndpoint` of the workload: `cpln workload get RELEASE_NAME-qscs --gvc GVC_NAME -o yaml` |
 | Node status (role, peers, account handle) | `cpln workload exec RELEASE_NAME-qscs --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-qscs-0 --container qscs -- qscs status` (use your `initialLocation` for the master) |
-| Other workloads in the GVC | Not reachable internally; use the public URL |
+| Other workloads in the GVC | QSCS is not reachable internally; use the public URL |
 
 Verify with a request to the public URL (the `status.canonicalEndpoint` value, which already includes `https://`). Run it twice: the first request is fetched from the origin, and responses served from the cache carry an `x-qscs-cache` header (`HIT`, `PEER` or `PERSISTED`):
 
@@ -202,14 +320,29 @@ A new install is not linked to any account. To manage a deployment installed wit
 
 Upgrade the release in place. Nodes restart one at a time, and the cluster keeps hosted enrollment and its node identities.
 
-- Telemetry is on by default in 1.0.x and off by default in 1.1.0. If you upgrade with the CLI and want it to stay on, set `telemetryEnabled: true` in your values.
-- If your values file sets `image`, remove that line so the upgrade uses the 1.1.0 image.
+- Telemetry is on by default in 1.0.x and off by default from 1.1.0. If you upgrade with the CLI and want it to stay on, set `telemetryEnabled: true` in your values.
+- If your values file sets `image`, remove that line so the upgrade uses the 1.2.0 image.
+- Leave `additionalOrigins` and `originRoutes` empty. They cannot be added to a running cluster.
 
 ```bash
 cpln helm get values RELEASE_NAME -o yaml > values.yaml
 # edit values.yaml as described above
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/qscs \
-  --version 1.1.0 --gvc GVC_NAME -f values.yaml
+  --version 1.2.0 --gvc GVC_NAME -f values.yaml
+```
+
+### Upgrading from 1.1.0
+
+Upgrade the release in place. Nodes restart one at a time.
+
+- If your values file sets `image`, remove that line so the upgrade uses the 1.2.0 image.
+- Leave `additionalOrigins` and `originRoutes` empty. They cannot be added to a running cluster; to use more sites or routes, install a new release.
+
+```bash
+cpln helm get values RELEASE_NAME -o yaml > values.yaml
+# edit values.yaml as described above
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/qscs \
+  --version 1.2.0 --gvc GVC_NAME -f values.yaml
 ```
 
 ### Scaling and Availability
@@ -218,10 +351,36 @@ Add a node by adding its location to `additionalNodes` and upgrading the same re
 
 ```bash
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/qscs \
-  --version 1.1.0 --gvc GVC_NAME -f values.yaml
+  --version 1.2.0 --gvc GVC_NAME -f values.yaml
 ```
 
 Repeat a location in `additionalNodes` to run several nodes there. `volumeset.capacity` applies per node.
+
+### Confirming a Failover
+
+A `fenced` or `manual` route waits for you before the standby serves the site. Run `qscs status` on the standby node; here the standby is node 1 of `LOCATION_NAME`:
+
+```bash
+cpln workload exec RELEASE_NAME-qscs --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-qscs-1 --container qscs -- qscs status
+```
+
+The site's line reads `awaiting backend isolation operation=...` (`fenced`) or `awaiting manual approval operation=...` (`manual`). Copy the operation ID, and use your site's hostname in place of `api.example.com`.
+
+For a `fenced` route, first make sure the old origin can no longer accept writes, then confirm it:
+
+```bash
+cpln workload exec RELEASE_NAME-qscs --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-qscs-1 --container qscs -- \
+  sh -c 'printf "{\"origin\":\"api.example.com\",\"operation_id\":\"OPERATION_ID\",\"isolated\":true}\n" | qscs enrollment origin.fence'
+```
+
+For a `manual` route, approve the promotion:
+
+```bash
+cpln workload exec RELEASE_NAME-qscs --gvc GVC_NAME --location LOCATION_NAME --replica RELEASE_NAME-qscs-1 --container qscs -- \
+  sh -c 'printf "{\"origin\":\"api.example.com\",\"operation_id\":\"OPERATION_ID\",\"approved\":true}\n" | qscs enrollment origin.approve'
+```
+
+The reply contains `"acknowledged":true`. An operation ID confirms one promotion of one site.
 
 ### Troubleshooting
 
@@ -230,16 +389,25 @@ Repeat a location in `additionalNodes` to run several nodes there. `volumeset.ca
     The deployment message reads "This workload location is deactivated because maxScale is set to 0". `initialLocation` (or an `additionalNodes` entry) is not a location of your GVC. Check `cpln gvc get GVC_NAME -o yaml`, then use locations the GVC has. Never change `initialLocation` on a running cluster; reinstall instead.
   </Accordion>
   <Accordion title="503 with x-qscs-mode headless">
-    The node could not reach the origin (or, on a thin node, the master) and has no saved copy of that URL. Check that the origin is reachable from the node's location, and that the master's location can reach it too. An origin set to an internal `*.cpln.local` name does not work; use a public address. A few 503 responses right after install are normal.
+    The node could not reach the origin (or, on a thin node, the master) and has no saved copy of that URL. Check that the origin is reachable from the node's location, and that the master's location can reach it too. For a private or internal origin, set `allowPrivateBackend: true` on that site and allow the `RELEASE_NAME-qscs` workload in the origin's firewall. A few 503 responses right after install are normal.
   </Accordion>
   <Accordion title="A new node stays at Waiting to join">
     The master is not ready. Check `qscs status` on the first node (see [Connecting](#connecting)). With hosted enrollment, also check that the first node can reach `spooksystems.org`.
   </Accordion>
   <Accordion title="Nobody can sign in">
-    A new install has no readers. [Add one](#sign-in-with-instantauth) on the first node; the other nodes refuse `qscs instant-auth user add`.
+    With InstantAuth, a new install has no readers. [Add one](#sign-in-with-instantauth) on the first node; the other nodes refuse `qscs instant-auth user add`. With Identity Gate, check that your verifier at `identityAuthUrl` is reachable and answers as described in [Sign-in with Identity Gate](#sign-in-with-identity-gate).
+  </Accordion>
+  <Accordion title="Pages answer 401 with Identity Gate">
+    Only the root page `/` is public in this mode. Visitors sign in from a form on that page, then other paths are served.
+  </Accordion>
+  <Accordion title="The standby does not serve the site">
+    A `fenced` or `manual` route waits for an operator. `qscs status` on the standby shows `awaiting backend isolation` or `awaiting manual approval` with an operation ID; see [Confirming a Failover](#confirming-a-failover).
+  </Accordion>
+  <Accordion title="Changed sites or routes have no effect">
+    `additionalOrigins` and `originRoutes` are read only when the cluster first starts. Install a new release with the lists you want.
   </Accordion>
   <Accordion title="Install or upgrade fails on the image digest">
-    The error reads "qscs: local enrollment and InstantAuth need the chart's pinned image digest (a registry mirror of the same digest is fine)". `image` is set to a different image. Remove your `image` override, or point it at a mirror of the pinned digest.
+    The error reads "qscs: local enrollment, sign-in and private backend settings need the chart's pinned image digest (a registry mirror of the same digest is fine)". `image` is set to a different image. Remove your `image` override, or point it at a mirror of the pinned digest.
   </Accordion>
   <Accordion title="503 origin_unreachable on a slow origin">
     A node waits only a few seconds for the origin to start answering, then returns 503 if it has no saved copy. This limit is not configurable. A response that has started may take up to `requestTimeoutSeconds` to finish; raise it for large files.
@@ -252,17 +420,19 @@ Repeat a location in `additionalNodes` to run several nodes there. `volumeset.ca
 - **`initialLocation` must be a location of your GVC.** With any other location the install succeeds but no node starts.
 - **Uninstalling deletes the volume set and the node identities.** A reinstall enrolls as a new, separate deployment.
 - **Never change `initialLocation` or the release name** of a running cluster, and never copy a volume to another node: each volume holds one node's identity.
-- **`localEnrollment` and `instantAuth` are set at install only.** A running cluster keeps the enrollment it started with.
+- **Enrollment and sign-in (`localEnrollment`, `instantAuth`, `identityGate`) are chosen at install.** A running cluster keeps the enrollment it started with.
+- **`additionalOrigins` and `originRoutes` are chosen at install** and cannot be changed by an upgrade.
+- **Set `automatic` failover between separate origins only if your application prevents conflicting writes.**
 - **Add readers on the first node only.**
 - When the origin is down, nodes keep serving a saved response until its cache lifetime ends; requests for anything not saved return 503.
-- Every cache miss on a thin node goes through the master, so the master's location needs access to the origin.
+- For a site without a route, every cache miss on a thin node goes through the master, so the master's location needs access to the origin.
 - Changes to `publicCIDRs` can take several minutes to apply.
 - The release name can be at most 44 characters.
 
 ## External References
 
 - [QSCS documentation](https://spooksystems.io/documentation/)
-- [What is QSCS?](https://spooksystems.io/documentation/what-is-qscs/)
 - [Configuring origins](https://spooksystems.io/documentation/configuring-origins/)
 - [Prometheus metrics and health](https://spooksystems.io/documentation/observability/)
 - [Set up InstantAuth](https://spooksystems.io/documentation/instantauth/)
+- [Identity Gate](https://spooksystems.io/documentation/gated-identity/)
