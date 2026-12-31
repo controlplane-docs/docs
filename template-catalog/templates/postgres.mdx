@@ -1,13 +1,13 @@
 ---
 title: PostgreSQL
 icon: /template-catalog/templates/icons/postgresql.png
-description: Single-replica PostgreSQL 19 on a persistent volume, with optional PgBouncer connection pooling, scheduled verified S3, GCS or MinIO backups and optional retention cleanup. Deploys into an existing GVC and needs a dictionary credentials secret created before install.
-keywords: ['pg', 'postgres', 'rdbms', 'oltp', 'sql database', 'connection pooler', 'pg_dump', 'pg_dumpall', 'psql', 'pgadmin', 'rds alternative', 'alter role', 'database template']
+description: Single-replica PostgreSQL 19 on a persistent volume, with optional PgBouncer pooling, verified scheduled backups to S3, GCS, MinIO or a volume set, and a restore job. Deploys into an existing GVC and needs a dictionary credentials secret created before install.
+keywords: ['pg', 'postgres', 'rdbms', 'oltp', 'sql database', 'connection pooler', 'pg_dump', 'pg_dumpall', 'psql', 'pgadmin', 'rds alternative', 'alter role', 'database restore', 'capacity ai', 'database template']
 ---
 
 ## Overview
 
-PostgreSQL is a widely used open-source relational database. This template deploys one PostgreSQL 19 server on a persistent volume, an optional [PgBouncer](https://www.pgbouncer.org/) connection pooler in front of it, and an optional cron job that writes verified, compressed `pg_dumpall` backups to AWS S3, Google Cloud Storage or a MinIO (S3-compatible) bucket, and an optional second job that deletes old backups on a daily and weekly keep policy.
+PostgreSQL is a widely used open-source relational database. This template deploys one PostgreSQL 19 server on a persistent volume, an optional [PgBouncer](https://www.pgbouncer.org/) connection pooler in front of it, and an optional cron job that writes verified, compressed `pg_dumpall` backups to AWS S3, Google Cloud Storage, a MinIO (S3-compatible) bucket or a shared volume set. Old backups are deleted on a daily and weekly keep policy, and a restore job is included for you to start on demand.
 
 Database credentials are **not** template values. The server reads its username, password and database name from a [dictionary secret](/guides/create-secret/dictionary) you create before installing, so no password passes through Helm or lands in the release. The template creates no secret of its own.
 
@@ -25,14 +25,16 @@ This is a single server, not a cluster — there is no replication or failover. 
 |---|---|---|---|
 | Workload | `RELEASE_NAME-postgres` | PostgreSQL 19 server (stateful, 1 replica, TCP `5432`) | — |
 | Volume Set | `RELEASE_NAME-pg-vs` | `PGDATA` on an `ext4` general-purpose SSD volume; snapshotted daily at 03:00 UTC and kept 7 days by default; a final snapshot is also taken when the volume set is deleted | — |
-| Identity | `RELEASE_NAME-pg-identity` | Shared by the database, pooler and backup workloads; carries the cloud account binding when backups use AWS or GCP | — |
+| Identity | `RELEASE_NAME-pg-identity` | Shared by the database, pooler, backup and restore workloads; carries the cloud account binding when backups use AWS or GCP | — |
 | Policy | `RELEASE_NAME-pg-policy` | Grants the identity `reveal` on exactly the credential secrets you created | — |
-| Identity | `RELEASE_NAME-pg-cleanup-identity` | Used only by the retention cleanup; carries the cleanup credential's cloud binding, separate from the backup identity | `backup.enabled: true` and `backup.retention.enabled: true` |
+| Identity | `RELEASE_NAME-pg-cleanup-identity` | Used only by the retention cleanup; carries the cleanup credential's cloud binding, separate from the backup identity | `backup.enabled: true` and `backup.retention.enabled: true` (not with `backup.provider: volume`) |
 | Policy | `RELEASE_NAME-pg-backup-reveal` | Grants the identity `reveal` on the backup job's MinIO credential secret | `backup.enabled: true` and `backup.provider: minio` |
 | Policy | `RELEASE_NAME-pg-cleanup-policy` | Grants the cleanup identity `reveal` on the cleanup's MinIO credential secret only | `backup.enabled: true`, `backup.retention.enabled: true` and `backup.provider: minio` |
 | Workload | `RELEASE_NAME-pgbouncer` | PgBouncer connection pooler (serverless, TCP `5432`) | `pgbouncer.enabled: true` |
-| Workload | `RELEASE_NAME-postgres-backup` | Scheduled, verified `pg_dumpall` to S3, GCS or MinIO (cron). It can write and read, never delete | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-backup` | Scheduled, verified `pg_dumpall` to S3, GCS, MinIO or a volume set (cron). On a bucket it can write and read, never delete | `backup.enabled: true` |
 | Workload | `RELEASE_NAME-postgres-backup-cleanup` | Deletes old verified backups (cron), with its own identity and credential. S3 and MinIO only | `backup.enabled: true` and `backup.retention.enabled: true` |
+| Workload | `RELEASE_NAME-postgres-restore` | Replays a verified backup into this release's database (cron, suspended; you start it) | `backup.enabled: true` |
+| Volume Set | `RELEASE_NAME-postgres-dumps` | Holds the backups on a shared file system; kept on uninstall by default | `backup.enabled: true` and `backup.provider: volume` without `backup.volume.existingVolumeset` |
 
 ## Prerequisites
 
@@ -68,7 +70,7 @@ secret is added or the reference to the secret removed.
 Use `get-deployments` — plain `cpln workload get` has no `versions` key. Creating the missing secret repairs the deployment on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-postgres --gvc GVC_NAME` to skip the wait.
 </Warning>
 
-Backups are optional and need a bucket plus, for AWS or GCP, a Control Plane [cloud account](/guides/create-cloud-account) — see [Backing Up](#backing-up). Nothing else is required for a default install.
+Backups are optional. To a bucket they need the bucket plus, for AWS or GCP, a Control Plane [cloud account](/guides/create-cloud-account); to a [volume set](#volume-set) they need nothing. See [Backing Up](#backing-up). Nothing else is required for a default install.
 
 ## Installation
 
@@ -76,9 +78,11 @@ Install the chart from the marketplace registry, pointing it at the secret you c
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres \
-  --version 4.3.1 --gvc GVC_NAME \
+  --version 4.4.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=SECRET_NAME
 ```
+
+Chart `4.4.0` runs PostgreSQL 19. Chart `3.6.0` is the PostgreSQL 18 line, with the same volume set backups, restore job and Capacity AI switch.
 
 Or follow the instructions for your preferred method:
 
@@ -118,12 +122,18 @@ resources:
   minMemory: 128Mi
   maxCpu: 500m
   maxMemory: 256Mi
+
+# Capacity AI sizes the Postgres workload from its usage, between resources.minCpu / minMemory (the floor)
+# and maxCpu / maxMemory. Some locations restart the database to apply a new size.
+capacityAI: false
 ```
+
+`capacityAI` applies to the PostgreSQL workload only. Turning it on or off restarts the server.
 
 A boot guard runs before the server starts. It compares the major version of the data directory with the image's major and, on a mismatch, refuses to start the server and changes nothing on the volume. An image change therefore never converts data; the in-place major upgrade does. See [Upgrading From 3.x](#upgrading-from-3-x).
 
 <Note>
-On a stateful workload the ratio of `maxCpu` to `minCpu` may not exceed 4:1. Raising `maxCpu` without raising `minCpu` can cross that limit and is rejected when the workload is applied.
+With `capacityAI: false`, a minimum below a quarter of the maximum is rejected when the workload is applied, so raise `minCpu` together with `maxCpu`. With `capacityAI: true` the floor can sit much lower than the maximum.
 </Note>
 
 ### In-place Major Upgrade
@@ -187,7 +197,7 @@ internalAccess: # Sets the internal firewall scope - if set to none, replicas wi
 | `same-org` | Every workload in the same org |
 | `workload-list` | Only the workloads listed in `internalAccess.workloads` |
 
-The same setting applies to the PgBouncer workload when it is enabled. A change to `internalAccess` can take several minutes to take effect — re-test before concluding it did not apply.
+The same setting applies to the PgBouncer workload when it is enabled. With `workload-list`, list every workload of this release that connects to PostgreSQL: `RELEASE_NAME-pgbouncer` when the pooler is on, and `RELEASE_NAME-postgres-backup` and `RELEASE_NAME-postgres-restore` when backups are on. A change to `internalAccess` can take several minutes to take effect — re-test before concluding it did not apply.
 
 ### PgBouncer
 
@@ -215,21 +225,21 @@ pgbouncer:
 
 ### Backup
 
-A cron workload runs `pg_dumpall` on the schedule and uploads a gzip-compressed SQL dump of every database and role to the bucket for the chosen `provider`. It authenticates with the `username` and `password` from your credentials secret. Each provider's bucket, cloud account and policy steps are under [Backing Up](#backing-up).
+A cron workload runs `pg_dumpall` on the schedule and writes a gzip-compressed SQL dump of every database and role to the destination chosen by `provider`: a bucket or a volume set. It authenticates with the `username` and `password` from your credentials secret. The setup steps for each destination are under [Backing Up](#backing-up).
 
-Each backup is checked before it counts. The job verifies the dump while it streams (sha256, a gzip test, and the `pg_dumpall` end-of-cluster marker), compares the stored object with what it sent (size and the provider's checksum), and only then writes `<dump>.manifest.json` next to the dump. A dump without a manifest is not a verified backup.
+Each backup is checked before it counts. The job verifies the dump while it streams (sha256, a gzip test, and the `pg_dumpall` end-of-cluster marker), compares what was stored with what it sent (size and checksum), and only then writes `<dump>.manifest.json` next to the dump. A dump without a manifest is not a verified backup.
 
 ```yaml
 backup: # compatible with Postgres 17+
   enabled: false
-  image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.2.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
+  image: ghcr.io/controlplane-com/backup-images/postgres-backup:19.3.0 # PostgreSQL 19 client; also backs up a server pinned to 17 or 18
   schedule: "0 2 * * *"   # daily at 2am UTC
 
   resources:
     cpu: 100m
     memory: 128Mi
 
-  provider: aws # Options: aws, gcp, or minio
+  provider: aws # Options: aws, gcp, minio, or volume
 
   aws:
     bucket: my-postgres-bucket
@@ -252,10 +262,16 @@ backup: # compatible with Postgres 17+
     credentialsSecretName: my-postgres-minio-credentials
     prefix: postgres/backups # folder name where your backups will be stored
 
+  volume: # Backup to a shared volume set in this GVC: no bucket and no cloud account. Needs retention.enabled: true and retention.dryRun: false.
+    capacity: 10            # size of the dump volume set in GiB (minimum is 10)
+    keepOnUninstall: true   # the dump volume set stays when the release is uninstalled; delete it yourself when done
+    existingVolumeset: ""   # mount this volume set instead of creating one, e.g. one kept from an earlier release
+
   # ─── Retention cleanup ─────────────────────────────────────────────
   # A separate job with its own credential deletes old VERIFIED backups (those with a manifest).
   # Dumps without a manifest, including those from versions before 3.5.0 or 4.0.0-4.1.0, are never deleted.
-  # Not available with provider gcp yet.
+  # Not available with provider gcp yet. With provider volume the backup job itself deletes them after
+  # each backup: there is no second job, and schedule and resources below are not used.
   retention:
     enabled: false
     dryRun: true           # true = only log what would be deleted; set false to delete
@@ -279,7 +295,7 @@ backup: # compatible with Postgres 17+
 The `backup.retention` block is explained under [Backup retention](#backup-retention).
 
 <Note>
-Backups require PostgreSQL 17 or later. The default `backup.image` (`19.2.0`) also dumps a server pinned to 17 or 18. A dump restores into the same PostgreSQL major or a newer one; replaying a dump into an older major can print `unrecognized configuration parameter` errors on `SET` lines, which `psql` skips. If you stay on 18 and restore into 18, set `backup.image` to `ghcr.io/controlplane-com/backup-images/postgres-backup:18.3.0`.
+Backups require PostgreSQL 17 or later. The default `backup.image` (`19.3.0`) also dumps a server pinned to 17 or 18. A dump restores into the same PostgreSQL major or a newer one; replaying a dump into an older major can print `unrecognized configuration parameter` errors on `SET` lines, which `psql` skips. If you stay on 18 and restore into 18, set `backup.image` to `ghcr.io/controlplane-com/backup-images/postgres-backup:18.4.0`. The restore job and the `volume` destination need `19.3.0` or later, or `18.4.0` on PostgreSQL 18.
 </Note>
 
 ## Connecting
@@ -312,13 +328,17 @@ cpln workload exec RELEASE_NAME-postgres --gvc GVC_NAME --container postgresql -
 
 ### Backing Up
 
-Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that provider's setup below first. The job writes `postgres-TIMESTAMP.sql.gz` objects and a matching `postgres-TIMESTAMP.sql.gz.manifest.json` under `backup.PROVIDER.prefix` in your bucket on every run of `backup.schedule`. The manifest is written last, only after the dump and the stored object pass their checks, so only dumps that have a manifest count as backups.
+Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that provider's setup below first. The job writes `postgres-TIMESTAMP.sql.gz` and a matching `postgres-TIMESTAMP.sql.gz.manifest.json` on every run of `backup.schedule`: under `backup.PROVIDER.prefix` in your bucket, or in the folder `RELEASE_NAME-postgres` on the volume set. The manifest is written last, only after the dump and the stored copy pass their checks, so only dumps that have a manifest count as backups. To run a backup now, start the job yourself:
 
-The backup credential can write and read but cannot delete (on S3 and MinIO it cannot list either). Retention cleanup, when you turn it on, runs as a separate job with a separate credential (see [Backup retention](#backup-retention)).
+```bash
+cpln workload cron start RELEASE_NAME-postgres-backup --gvc GVC_NAME --location LOCATION_NAME
+```
+
+On a bucket, the backup credential can write and read but cannot delete (on S3 and MinIO it cannot list either). Retention cleanup, when you turn it on, runs as a separate job with a separate credential (see [Backup retention](#backup-retention)).
 
 #### Backup Prerequisites
 
-Complete the steps for your provider before enabling backups.
+Complete the steps for your bucket provider before enabling backups. A [volume set](#volume-set) has no prerequisites.
 
 #### AWS S3
 
@@ -408,6 +428,41 @@ cpln secret create-dictionary --name my-postgres-minio-cleanup-credentials \
 
 The policy this template creates grants the identity `reveal` on these secrets as well as the database credentials secret, and on nothing else.
 
+#### Volume Set
+
+With `backup.provider: volume` the backups go to a shared volume set in the same GVC, `RELEASE_NAME-postgres-dumps`, which the template creates. No bucket, cloud account or credential is involved, and the backup job has no outbound internet access.
+
+```yaml
+backup:
+  enabled: true
+  provider: volume
+  volume:
+    capacity: 10
+  retention:
+    enabled: true
+    dryRun: false
+```
+
+- **Retention is required.** The volume has a fixed size, so the template refuses `volume` unless `backup.retention.enabled` is `true` and `backup.retention.dryRun` is `false`. The backup job deletes old verified backups after each backup, keeping `keepDaily` and `keepWeekly` (see [Backup retention](#backup-retention)). There is no separate cleanup job, and `backup.retention.schedule` and `backup.retention.resources` are not used.
+- **Size it for the backups you keep.** With the defaults that is up to 11 dumps. Each run logs `Volume usage: N MiB of N GiB` and warns from 80%. A full volume refuses the write, and the backup fails without leaving a partial dump.
+- **Grow a volume with the CLI.** Raising `backup.volume.capacity` alone only sizes a new volume, so expand the existing one (size in GiB) and set the value to the same number:
+
+```bash
+cpln volumeset expand RELEASE_NAME-postgres-dumps --gvc GVC_NAME --new-size 20 --location LOCATION_NAME --volume-index 0
+```
+
+- **The volume set outlives the release.** With `backup.volume.keepOnUninstall: true` (the default), `helm uninstall` leaves it in the GVC, and it is billed until you delete it:
+
+```bash
+cpln volumeset delete RELEASE_NAME-postgres-dumps --gvc GVC_NAME
+```
+
+- **Reuse a volume set with `backup.volume.existingVolumeset`.** The template then creates none and mounts the one you name. Use it to install again after an uninstall (an install under the same release name fails while the kept volume set exists, unless you set this), and to [restore another release's backups](#with-the-restore-job) into a new one. A release never deletes a volume set it mounts this way.
+
+<Warning>
+**A bucket is the safer place for production backups.** Deleting the GVC deletes the volume set and every dump on it, the volume takes no snapshots, and nothing stops a job that mounts it from deleting dumps. In a GVC with several locations each location has its own volume, so a restore sees the dumps of the location it runs in. A BYOK location needs shared storage set up before it can hold a shared volume set.
+</Warning>
+
 #### Bucket versioning
 
 The backup credential cannot delete, but S3 and MinIO still let it overwrite a key. Turn on versioning so an overwritten or deleted backup stays recoverable as a noncurrent version, and keep a noncurrent-version expiry rule (see [Backup retention](#backup-retention)) to reclaim the space:
@@ -420,7 +475,7 @@ mc version enable ALIAS/BUCKET_NAME
 
 #### Backup retention
 
-Old backups are removed either by the template's **retention cleanup** (AWS S3 and MinIO) or by a **lifecycle rule** on the bucket (any provider). Use one, not both.
+On a bucket, old backups are removed either by the template's **retention cleanup** (AWS S3 and MinIO) or by a **lifecycle rule** on the bucket (any provider). Use one, not both. With `backup.provider: volume` the backup job applies the same daily and weekly policy itself after each backup.
 
 **Retention cleanup.** Set `backup.retention.enabled: true`. A separate cron job, `RELEASE_NAME-postgres-backup-cleanup`, runs on `backup.retention.schedule` with its own identity and credential. It starts in dry run: it logs what it would delete and deletes nothing. Read a few runs, then set `backup.retention.dryRun: false`.
 
@@ -486,6 +541,51 @@ mc ilm rule ls ALIAS/BUCKET_NAME
 The `Noncurrent` parts matter only on a versioned bucket, where expiry otherwise just adds a delete marker.
 
 ### Restoring a Backup
+
+Restore with the [restore job](#with-the-restore-job) the release includes, or replay a dump [by hand](#by-hand).
+
+#### With the Restore Job
+
+When backups are on, the release has a suspended cron workload, `RELEASE_NAME-postgres-restore`. It never runs on its own. Start it to replay a backup into this release's database, then read the result and the log:
+
+```bash
+cpln workload cron start RELEASE_NAME-postgres-restore --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron get RELEASE_NAME-postgres-restore --gvc GVC_NAME
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres-restore"} |= "RESTORE"' --limit 50 --since 30m
+```
+
+The job picks the newest verified backup, reads it in full and compares its size and checksum with the manifest, and only then replays it. The run is `Successful` and the log ends with `RESTORE COMPLETE` when every statement was applied; otherwise the last line is `RESTORE FAILED:` with the reason. It needs backup image `19.3.0` or later (the default), or `18.4.0` on PostgreSQL 18.
+
+- **It restores into an empty database.** A target that already holds tables is refused. Restore into a new release, or drop the databases first (see [By Hand](#by-hand)).
+- **The superuser keeps the password in this release's secret.** Every other role comes back with the password it had when the backup was taken.
+- **A backup restores into the same PostgreSQL major or a newer one.** A dump from a newer major is refused.
+
+Add `--env NAME=VALUE` to the `cron start` command to change what is restored:
+
+| Variable | Use |
+|---|---|
+| `RESTORE_DUMP` | The backup to restore, by file name, such as `postgres-TIMESTAMP.sql.gz`. **Required with `aws` and `minio`**, where the backup credential cannot list the bucket; with `gcp` and `volume` the default is the newest verified backup. |
+| `RESTORE_FROM` | Read another release's backups: `OLD_RELEASE-postgres` on a dump volume set this release mounts, or with `gcp` another `prefix` in the same bucket. With `aws` and `minio` the backup credential reads only its own prefix. |
+| `RESTORE_ALLOW_UNVERIFIED` | `true` restores a backup that has no manifest (taken by a version without verified backups). It must still be a complete dump. |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays over a database that holds tables. Existing tables are not rolled back; expect errors. |
+
+**Restore another release's volume backups into a new release** (after an uninstall, or to move from PostgreSQL 18 to 19). Install the new release with the old dump volume set, then start its restore job with the old release's folder:
+
+```bash
+cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/postgres \
+  --version 4.4.0 --gvc GVC_NAME \
+  --set config.credentialsSecretName=SECRET_NAME \
+  --set backup.enabled=true --set backup.provider=volume \
+  --set backup.retention.enabled=true --set backup.retention.dryRun=false \
+  --set backup.volume.existingVolumeset=OLD_RELEASE-postgres-dumps
+
+cpln workload cron start NEW_RELEASE-postgres-restore --gvc GVC_NAME --location LOCATION_NAME \
+  --env RESTORE_FROM=OLD_RELEASE-postgres
+```
+
+The new release then writes its own backups to its own folder on the same volume set, and its retention never deletes the old release's dumps.
+
+#### By Hand
 
 Each backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Pick a backup that has a `.manifest.json` next to it. Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
 
@@ -637,7 +737,7 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg-guard"' --s
 
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres \
-      --version 4.3.1 --gvc GVC_NAME \
+      --version 4.4.0 --gvc GVC_NAME \
       -f my-values.yaml --set majorUpgrade.enabled=true
     ```
 
@@ -660,7 +760,7 @@ The conversion keeps your indexes as they are (no reindex) and refreshes the pla
 ```bash
 cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "pg_upgrade"' --since 1h
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres \
-  --version 4.3.1 --gvc GVC_NAME \
+  --version 4.4.0 --gvc GVC_NAME \
   -f my-values.yaml --set majorUpgrade.enabled=false --set image=postgres:18
 ```
 
@@ -675,9 +775,11 @@ Fix the cause the logs named, then run the in-place upgrade again. An upgrade in
 
 **Stay on PostgreSQL 18 with this chart.** Run the upgrade again with the image pinned, and keep `image: postgres:18` in your values file for every later upgrade — `cpln helm upgrade` does not reuse the installed values. The Console upgrade wizard keeps the installed image for you.
 
+To stay on the PostgreSQL 18 chart line instead, upgrade to chart `3.6.0`, which has the same volume set backups, restore job and Capacity AI switch. If your values set `backup.image`, move it to `ghcr.io/controlplane-com/backup-images/postgres-backup:18.4.0` so the restore job can run.
+
 ```bash
 cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres \
-  --version 4.3.1 --gvc GVC_NAME \
+  --version 4.4.0 --gvc GVC_NAME \
   -f my-values.yaml --set image=postgres:18
 ```
 
@@ -703,7 +805,7 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres
   </Step>
 </Steps>
 
-**Move to PostgreSQL 19 under the same release name.** Clients are unchanged and the database is down for the whole dump and restore. Enable the backup job on the 3.x release and take a backup, uninstall the release, install this version under the same name, and replay the backup as in [Restoring a Backup](#restoring-a-backup).
+**Move to PostgreSQL 19 under the same release name.** Clients are unchanged and the database is down for the whole dump and restore. This needs backups to a bucket, or to a volume set that is kept on uninstall. Take a backup with the backup job (enable it on the 3.x release if needed), uninstall the release, install this version under the same name, and replay the backup as in [Restoring a Backup](#restoring-a-backup). With a volume set, install with `backup.volume.existingVolumeset=RELEASE_NAME-postgres-dumps`.
 
 ### Scaling and Availability
 
@@ -766,7 +868,28 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres
 
     **Cause:** `resources.maxCpu` is more than four times `resources.minCpu`, which the platform rejects on a stateful workload.
 
-    **Fix:** raise `resources.minCpu` or lower `resources.maxCpu` so the ratio is at most 4:1.
+    **Fix:** raise `resources.minCpu` or lower `resources.maxCpu` so the ratio is at most 4:1, or set `capacityAI: true`.
+  </Accordion>
+  <Accordion title="Backup to a volume set fails with 'Disk quota exceeded'">
+    **Symptom:** the backup run fails and its log shows `Disk quota exceeded`.
+
+    **Cause:** the dump volume is full.
+
+    **Fix:** expand it as in [Volume Set](#volume-set). Raising `backup.volume.capacity` alone only sizes a new volume.
+  </Accordion>
+  <Accordion title="Restore fails with 'no verified backup' or 'cannot list'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: no verified backup in /backup/RELEASE_NAME-postgres` or `RESTORE FAILED: cannot list ...`.
+
+    **Cause:** a new release that mounts an existing volume set looks in its own folder; with `aws` and `minio` the backup credential cannot list the bucket.
+
+    **Fix:** on a volume set, pass `--env RESTORE_FROM=OLD_RELEASE-postgres` (the message lists the folders). On `aws` or `minio`, name the dump with `--env RESTORE_DUMP=postgres-TIMESTAMP.sql.gz`.
+  </Accordion>
+  <Accordion title="Install fails on the dumps volume set with a missing cpln/release tag">
+    **Symptom:** an install stops on `RELEASE_NAME-postgres-dumps`, reporting that it is `missing the 'cpln/release' tag`.
+
+    **Cause:** a volume set kept from an earlier release of the same name exists.
+
+    **Fix:** set `backup.volume.existingVolumeset=RELEASE_NAME-postgres-dumps`, or delete the volume set if you no longer need its backups.
   </Accordion>
 </AccordionGroup>
 
@@ -775,11 +898,13 @@ cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres
 - **Create the credentials secret before installing.** A reference to a secret that does not exist wedges the workload with no log output; see [Prerequisites](#prerequisites) for the one command that shows the reason.
 - **Credentials are read only when the volume is first initialized.** Rotate with `ALTER ROLE` inside PostgreSQL, then update the secret — see [Rotating the Password](#rotating-the-password).
 - **Do not scale the server past one replica.** It is a single instance on a single volume, not a replicated cluster.
-- **`cpln helm uninstall` deletes the volume set** and the database with it (its final snapshot is kept 7 days). Your credentials secret is yours and is left alone.
+- **`cpln helm uninstall` deletes the data volume set** and the database with it (its final snapshot is kept 7 days). Your credentials secret is yours and is left alone.
+- **The dump volume set of `backup.provider: volume` is kept on uninstall and keeps being billed** until you delete it. To install again under the same release name, set `backup.volume.existingVolumeset` to it.
+- **Use a bucket for production backups.** Deleting the GVC deletes a volume set and every dump on it.
 - **Every `cpln helm upgrade` restarts the server.** Treat each one as a short planned write outage.
 - **A 3.x release must run the in-place upgrade or pin `image: postgres:18`, or the boot guard keeps the server not ready.** A pin stays in your values on every later upgrade; the in-place upgrade moves the data to 19. See [Upgrading From 3.x](#upgrading-from-3-x).
 - **Upgrading from 4.0.2 or earlier turns on daily volume snapshots.** Set `volumeset.snapshots.schedule: ""` to keep them off.
-- **Backups need a manifest to count.** Retention cleanup never deletes a dump without one, and only verified backups are cleaned up. Retention is available on S3 and MinIO only; on GCS use a lifecycle rule.
+- **Backups need a manifest to count.** Retention cleanup never deletes a dump without one, and only verified backups are cleaned up. Retention is available on S3, MinIO and volume sets; on GCS use a lifecycle rule.
 - **Upgrading from 3.3.0 or earlier is a breaking change** — the removed keys stop the upgrade rather than resetting a password. See [Upgrading From Earlier Versions](#upgrading-from-earlier-versions).
 
 ## External References
