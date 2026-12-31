@@ -360,52 +360,65 @@ Lifecycle rules run in the background; objects are removed within about a day of
 ### Restoring a Backup
 
 <Warning>
-**Rehearse this restore on a throwaway release before you need it.** It follows from what the chart configures (a `pg_dumpall` dump, restored with `psql`) and what the backup image contains.
+**Rehearse this restore on a throwaway release before you need it.**
 </Warning>
 
-Each backup is a gzip-compressed `pg_dumpall` script that recreates the roles and databases it contains, so it is restored by connecting to the `postgres` maintenance database as the `username` from your credentials secret. Because the script creates the FusionAuth database rather than merging into it, restore into a server where that database does not exist — a fresh install, or one whose database you have dropped.
+Each backup is a gzip-compressed `pg_dumpall` script that recreates the roles and databases it contains, so it is restored by connecting as the `username` from your credentials secret.
 
-Run the following from a client that can reach both the bucket and the database. The simplest client is your own machine with a tunnel to the database workload open in another terminal, using `--host=127.0.0.1`:
+**A replay adds what is missing; it does not roll data back.** It recreates roles, databases and tables that no longer exist. Into a table that still exists it loads nothing (its `COPY` stops at the first row that is already there) or, in a table without a primary key, adds every row a second time, and it resets sequences to their backed-up values. `psql` still exits 0. A backup holds every database on the server, so restore it onto a server without them: stop writes, download the backup, drop each database it holds, then replay it and read its errors. The steps below take FusionAuth offline until the final redeploy.
+
+Run the following from a client that can reach both the bucket and the database. The simplest client is your own machine with a tunnel to the database workload open in another terminal, using `H=127.0.0.1`:
 
 ```bash
 cpln port-forward RELEASE_NAME-postgres 5432:5432 --gvc GVC_NAME
 ```
 
 <Steps>
-  <Step title="Stop FusionAuth from holding connections and drop the database">
-    FusionAuth keeps a connection pool open, so drop the database with `FORCE` (PostgreSQL 13 and later), substituting the `database` value from your credentials secret:
-
-    ```bash
-    export PGPASSWORD="PASSWORD"
-    psql --host=127.0.0.1 --port=5432 --username=USERNAME --dbname=postgres \
-      -c 'DROP DATABASE DATABASE WITH (FORCE);'
-    ```
-
-    FusionAuth will log database errors until the restore completes and it is redeployed in the last step.
-  </Step>
-  <Step title="Stream the dump into the server">
+  <Step title="Download the backup">
     <Tabs>
       <Tab title="AWS S3">
         ```bash
-        aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-          | gunzip \
-          | psql --host=127.0.0.1 --port=5432 --username=USERNAME --dbname=postgres
-
-        unset PGPASSWORD
+        aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" backup.sql.gz
         ```
       </Tab>
       <Tab title="GCS">
         ```bash
-        gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-          | gunzip \
-          | psql --host=127.0.0.1 --port=5432 --username=USERNAME --dbname=postgres
-
-        unset PGPASSWORD
+        gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" backup.sql.gz
         ```
       </Tab>
     </Tabs>
+  </Step>
+  <Step title="Drop the databases the backup holds">
+    ```bash
+    gunzip -c backup.sql.gz | grep '^CREATE DATABASE'
+    ```
 
-    An `already exists` error for the role the server created at first boot is expected; the rest of the script loads normally.
+    FusionAuth keeps a connection pool open, so drop each database listed with `FORCE`, connected to `template1`. FusionAuth logs database errors until the restore completes and it is redeployed in the last step.
+
+    ```bash
+    export PGPASSWORD="PASSWORD"
+    H=127.0.0.1
+
+    # once for each database listed
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+    # only if you also keep data in the postgres database
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+    ```
+  </Step>
+  <Step title="Replay the dump">
+    In the same shell, replay the dump and check its errors:
+
+    ```bash
+    gunzip -c backup.sql.gz \
+      | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+    grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
+
+    unset PGPASSWORD
+    ```
+
+    The last command prints nothing when the restore is complete: `already exists` errors are for the role the server keeps. Any other error line (`duplicate key value`, `permission denied`) is a part of the dump that was not restored. Every database in the backup returns to its state at the time of the backup.
   </Step>
   <Step title="Redeploy FusionAuth">
     Force a redeployment so FusionAuth reconnects to the restored database with a clean pool:

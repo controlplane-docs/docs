@@ -102,7 +102,7 @@ global:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-multi-location \
-  --version 3.0.2 --gvc GVC_NAME -f postgres-locations.yaml \
+  --version 3.0.3 --gvc GVC_NAME -f postgres-locations.yaml \
   --set postgres.credentialsSecretName=POSTGRES_CREDENTIALS_SECRET_NAME
 ```
 
@@ -176,7 +176,7 @@ Changing `global.locations` on a running release restarts every Patroni member a
 ### Image and Resources
 
 ```yaml
-image: controlplanecorporation/patroni-postgres:0.8
+image: controlplanecorporation/patroni-postgres:0.8.1
 
 resources:
   minCpu: 500m
@@ -332,7 +332,7 @@ backup:
     memory: 512Mi
 
   logical:
-    image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.1.0 # 17.1.0 = Postgres 17, 18.1.0 = Postgres 18
+    image: ghcr.io/controlplane-com/backup-images/postgres-backup:17.2.0 # 17.2.0 = Postgres 17, 18.2.0 = Postgres 18
     schedule: "0 2 * * *" # cron schedule, default is daily at 02:00 UTC
 
   walg:
@@ -580,20 +580,29 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 #### Logical
 
-Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting **through the proxy** — which always writes to the current primary — to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Run the commands from a client that can reach both the bucket and the cluster: a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres-proxy 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
+Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting **through the proxy** — which always writes to the current primary — to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Run the commands from a client that can reach both the bucket and the cluster: a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-postgres-proxy 5432:5432 --gvc GVC_NAME` open and `H=127.0.0.1` in place of the internal hostname.
+
+**A replay adds what is missing; it does not roll data back.** It recreates roles, databases and tables that no longer exist. Into a table that still exists it loads nothing (its `COPY` stops at the first row that is already there) or, in a table without a primary key, adds every row a second time, and it resets sequences to their backed-up values. `psql` still exits 0. A backup holds every database on the server, so restore it onto a server without them: stop the applications, drop each database the backup holds, then replay the dump and read its errors:
 
 <Tabs>
   <Tab title="AWS S3">
     ```bash
     export PGPASSWORD="PASSWORD"
+    H=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local
 
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
+    # the databases the backup holds
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - | gunzip | grep '^CREATE DATABASE'
+
+    # once for each database listed
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+    # only if you also keep data in the postgres database
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - | gunzip \
+      | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+    grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
 
     unset PGPASSWORD
     ```
@@ -601,14 +610,21 @@ Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restore
   <Tab title="GCS">
     ```bash
     export PGPASSWORD="PASSWORD"
+    H=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local
 
-    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
+    # the databases the backup holds
+    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - | gunzip | grep '^CREATE DATABASE'
+
+    # once for each database listed
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+    # only if you also keep data in the postgres database
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+
+    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - | gunzip \
+      | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+    grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
 
     unset PGPASSWORD
     ```
@@ -616,24 +632,31 @@ Each scheduled backup is a gzip-compressed `pg_dumpall` script, so it is restore
   <Tab title="MinIO">
     ```bash
     export PGPASSWORD="PASSWORD"
+    H=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local
     export AWS_ACCESS_KEY_ID="MINIO_ACCESS_KEY"
     export AWS_SECRET_ACCESS_KEY="MINIO_SECRET_KEY"
     aws configure set default.s3.addressing_style path
 
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - --endpoint-url "http://MINIO_ENDPOINT:9000" \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
+    # the databases the backup holds
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - --endpoint-url "http://MINIO_ENDPOINT:9000" | gunzip | grep '^CREATE DATABASE'
 
-    unset PGPASSWORD
+    # once for each database listed
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+    # only if you also keep data in the postgres database
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+    psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - --endpoint-url "http://MINIO_ENDPOINT:9000" | gunzip \
+      | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+    grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
+
+    unset PGPASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
     ```
   </Tab>
 </Tabs>
 
-`already exists` errors for the superuser, the `repl` role and the database that the cluster created at bootstrap are expected; the rest of the script loads normally. Restore into an empty cluster (a fresh install, or one whose databases you have dropped) to avoid duplicate-object errors on existing tables. Replicas receive the restored data through streaming replication; nothing has to be done per location.
+The last command prints nothing when the restore is complete: `already exists` errors are for the roles the server keeps. Any other error line (`duplicate key value`, `permission denied`) is a part of the dump that was not restored. Every database in the backup returns to its state at the time of the backup. Replicas receive the restored data through streaming replication; nothing has to be done per location.
 
 A manual `pg_dump -Fc` file from [Manual Dump on Demand](#manual-dump-on-demand) goes back in with `pg_restore`, again through the proxy and again base64-encoded, with `--stdin` so the file actually reaches the container:
 
@@ -641,10 +664,6 @@ A manual `pg_dump -Fc` file from [Manual Dump on Demand](#manual-dump-on-demand)
 base64 DATABASE.pgc | cpln workload exec RELEASE_NAME-postgres --gvc GVC_NAME --location LOCATION_NAME --container patroni-postgres --stdin --quiet -- \
   sh -c 'base64 -d | PGPASSWORD="$PG_PASSWORD" pg_restore -h RELEASE_NAME-postgres-proxy.GVC_NAME.cpln.local -U "$PG_USERNAME" -d "$PG_DATABASE" --clean --if-exists'
 ```
-
-<Note>
-A `pg_dumpall` dump of this template was replayed into a fresh cluster with zero errors during the template's test cycle; the exact commands above follow that procedure but were not themselves run against a 2.0.0 release. Rehearse them on a test release.
-</Note>
 
 #### WAL-G
 
@@ -799,10 +818,10 @@ global:
     - name: aws-us-west-2
       replicas: 1
   # delete global.gvc entirely; the chart refuses to render while it is present
-# image: delete it, or set controlplanecorporation/patroni-postgres:0.8 (the chart refuses 0.7 and earlier)
+# image: delete it, or set controlplanecorporation/patroni-postgres:0.8.1 (the chart refuses 0.7 and earlier)
 ```
 
-Keep every other key as it is, including `postgres.credentialsSecretName`, and keep the location list unchanged. All Postgres members and etcd members restart together, so **stop writes for the upgrade**: writes fail until the cluster is back, and writes acknowledged just before the restart can be lost (see [Important Notes](#important-notes)).
+Keep every other key as it is, including `postgres.credentialsSecretName`, and keep the location list unchanged. All Postgres members and etcd members restart together, so **stop writes for the upgrade**: writes fail until the cluster is back, and writes acknowledged while it rolls can be lost (see [Important Notes](#important-notes)). Keep writes stopped until the cluster is healthy.
 
 Afterwards the GVC belongs to you rather than to the release: `cpln helm uninstall` leaves it in place, and you delete it with `cpln gvc delete OLD_GVC_NAME` when you no longer need it. Details: [the keep-gvc script documentation](https://github.com/controlplane-com/templates/blob/main/scripts/README.md).
 
@@ -810,7 +829,7 @@ Afterwards the GVC belongs to you rather than to the release: `cpln helm uninsta
 
 Version 2.0.1 moves the default image to `controlplanecorporation/patroni-postgres:0.8`, which carries pgvector 0.8.7 and fixes CVE-2026-103484 (a database user who can create an IVFFlat index can run arbitrary code). It also changes how the HAProxy tier starts: a new proxy no longer waits for every member, and the old proxies keep serving until a new one is up. Nothing for you to do there.
 
-- Run `helm upgrade` in place. The fix is in the server library and applies on the upgrade's restart, which, like every upgrade of this chart, interrupts writes in every location and can lose the last writes acknowledged before it (see [Important Notes](#important-notes)). Stop writes first.
+- Run `helm upgrade` in place. The fix is in the server library and applies on the upgrade's restart, which, like every upgrade of this chart, interrupts writes in every location, and writes acknowledged while it rolls can be lost (see [Important Notes](#important-notes)). Stop writes before you start and keep them stopped until the cluster is healthy.
 - Existing data and indexes need nothing.
 - `\dx` keeps reporting the old `vector` version until you run the following in each database that has the extension; that only updates the recorded version.
 
@@ -829,7 +848,13 @@ Version 3.0.0 locks down the cluster's internals. Upgrade in place with `cpln he
 - **Patroni REST changes need a login** (switchover, failover, restart, reinitialize, `PATCH /config`): user `patroni`, password from the `password` key of your credentials secret. Reads such as `GET /cluster`, `/config` and `/primary` stay open to this release's own workloads. `patronictl` run inside a member picks the login up from its configuration file.
 - **The database password is removed from the Patroni configuration in etcd.** Every member deletes the stored copy on its first start after the upgrade.
 - **Daily snapshots turn on** for the data volumes when upgrading from 2.0.1 or earlier, and for the etcd volumes when upgrading from 2.1.0 or earlier. Set `volumeset.snapshots.schedule: ""` or `etcd.volumeset.snapshots.schedule: ""` to keep them off.
-- Like every upgrade of this chart, it restarts all members together: stop writes first (see [Important Notes](#important-notes)).
+- Like every upgrade of this chart, it restarts all members together: stop writes before you start and keep them stopped until the cluster is healthy (see [Important Notes](#important-notes)).
+
+### Upgrading From 3.0.2
+
+3.0.3 moves the database image to `controlplanecorporation/patroni-postgres:0.8.1` (0.8 with the Brotli security update, CVE-2026-111497) and the backup image to `postgres-backup:17.2.0`. PostgreSQL, Patroni and your data are unchanged.
+
+The upgrade restarts the Patroni members, which interrupts writes in every location, and writes acknowledged while it rolls can be lost. Stop writes before you start and keep them stopped until the cluster is healthy. If your values pin `image` to `0.8`, change it to `0.8.1` or remove it.
 
 ### Scaling and Availability
 
@@ -861,7 +886,7 @@ With **two locations**, losing one loses consensus quorum permanently: the survi
 
     ```bash
     cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/postgres-multi-location \
-      --version 3.0.2 --gvc GVC_NAME -f postgres-locations.yaml \
+      --version 3.0.3 --gvc GVC_NAME -f postgres-locations.yaml \
       --set postgres.credentialsSecretName=POSTGRES_CREDENTIALS_SECRET_NAME \
       --set etcd.recovery.forceNewClusterInLocation=LOCATION_NAME
     ```
@@ -1004,8 +1029,8 @@ cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-postgres"} |= "[patroni]"' --
 - **Credentials are read only when the cluster first bootstraps.** Rotate with `ALTER ROLE` on the superuser and `repl`, then update the secret and redeploy — see [Rotating the Password](#rotating-the-password).
 - **Replication is asynchronous.** A failover can lose the most recent transactions, bounded by the replication lag at the moment of failure.
 - **Every `cpln helm upgrade` can restart members in every location together, including a no-op one.** Expect a brief write outage.
-- **A `cpln helm upgrade` restarts every member together and can lose writes acknowledged just before it, so stop writes for the upgrade.**
-- **Existing data survives an upgrade** apart from those last writes. The same applies to changing `primaryLocation`, `global.locations` or `backup.mode`.
+- **A `cpln helm upgrade` can lose acknowledged writes. Stop writes before you start and keep them stopped until the cluster is healthy.** All members restart together, and replication is asynchronous.
+- **Existing data survives an upgrade** apart from those writes. The same applies to changing `primaryLocation`, `global.locations` or `backup.mode`.
 - **With `internalAccess.type: workload-list`, list only your clients** — this release's own tiers are added for you.
 - **Connect through the proxy or PgBouncer.** While either is on, the members and etcd accept connections only from this release's own workloads, so a client cannot connect to `replica-N` directly.
 - **Patroni REST changes need a login:** user `patroni`, password from the `password` key of your credentials secret. `patronictl` inside a member supplies it.
