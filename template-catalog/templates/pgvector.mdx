@@ -467,64 +467,62 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 Each backup is a gzip-compressed `pg_dumpall` script, so it is restored by connecting to the `postgres` maintenance database as the superuser from your credentials secret; the script recreates the roles and databases it contains. Because the dump includes `CREATE EXTENSION IF NOT EXISTS vector`, **restore into a server whose image carries pgvector** — a fresh install of this template, for example. Replaying it into a stock `postgres` image fails at that line and the tables are never created.
 
-Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-pgvector 5432:5432 --gvc GVC_NAME` open and `--host=127.0.0.1` in place of the internal hostname.
+Run the commands from a client that can reach both the bucket and the server — a workload inside the GVC, or your own machine with `cpln port-forward RELEASE_NAME-pgvector 5432:5432 --gvc GVC_NAME` open and `H=127.0.0.1` in place of the internal hostname.
 
-<Note>
-This procedure is derived from the backup image's script and the dump format it produces; it has not been exercised against a live install of this template. Rehearse a backup and restore before relying on it.
-</Note>
+**A replay adds what is missing; it does not roll data back.** It recreates roles, databases and tables that no longer exist. Into a table that still exists it loads nothing (its `COPY` stops at the first row that is already there) or, in a table without a primary key, adds every row a second time, and it resets sequences to their backed-up values. `psql` still exits 0. A backup holds every database on the server, so restore it onto a server without them: stop the applications, download the backup, drop each database it holds, then replay it and read its errors.
+
+Download the backup:
 
 <Tabs>
   <Tab title="AWS S3">
     ```bash
-    export PGPASSWORD="PASSWORD"
-
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-pgvector.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
-
-    unset PGPASSWORD
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" backup.sql.gz
     ```
   </Tab>
   <Tab title="GCS">
     ```bash
-    export PGPASSWORD="PASSWORD"
-
-    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-pgvector.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
-
-    unset PGPASSWORD
+    gsutil cp "gs://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" backup.sql.gz
     ```
   </Tab>
   <Tab title="MinIO">
     ```bash
-    export PGPASSWORD="PASSWORD"
     export AWS_ACCESS_KEY_ID="MINIO_ACCESS_KEY"
     export AWS_SECRET_ACCESS_KEY="MINIO_SECRET_KEY"
     aws configure set default.s3.addressing_style path
 
-    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" - --endpoint-url "http://MINIO_ENDPOINT:9000" \
-      | gunzip \
-      | psql \
-          --host=RELEASE_NAME-pgvector.GVC_NAME.cpln.local \
-          --port=5432 \
-          --username=USERNAME \
-          --dbname=postgres
+    aws s3 cp "s3://BUCKET_NAME/PREFIX/postgres-TIMESTAMP.sql.gz" backup.sql.gz --endpoint-url "http://MINIO_ENDPOINT:9000"
 
-    unset PGPASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
     ```
   </Tab>
 </Tabs>
 
-`already exists` errors for the role, the database and the `vector` extension that the server created at first boot are expected; the rest of the script loads normally. Restore into an empty database (a fresh install, or one whose tables you have dropped) to avoid duplicate-object errors on existing tables. Use a `psql` at least as new as the backup image (19 for the default) — an older client prints `invalid command \unrestrict` at the end of a newer dump.
+Then drop the databases, replay the dump and check its errors:
+
+```bash
+export PGPASSWORD="PASSWORD"
+H=RELEASE_NAME-pgvector.GVC_NAME.cpln.local
+
+# the databases the backup holds
+gunzip -c backup.sql.gz | grep '^CREATE DATABASE'
+
+# once for each database listed
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE "DATABASE" WITH (FORCE)'
+
+# only if you also keep data in the postgres database
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'DROP DATABASE postgres WITH (FORCE)'
+psql --host=$H --port=5432 --username=USERNAME --dbname=template1 -c 'CREATE DATABASE postgres'
+
+gunzip -c backup.sql.gz \
+  | psql --host=$H --port=5432 --username=USERNAME --dbname=postgres 2> restore-errors.log
+grep -E 'ERROR|FATAL' restore-errors.log | grep -v 'already exists'
+
+unset PGPASSWORD
+```
+
+The last command prints nothing when the restore is complete: `already exists` errors are for the role and extension the server keeps. Any other error line (`duplicate key value`, `permission denied`) is a part of the dump that was not restored. Every database in the backup returns to its state at the time of the backup.
+
+Use a `psql` at least as new as the backup image (19 for the default); an older client prints `invalid command \unrestrict` at the end of a newer dump.
 
 A dump taken by the default `postgres-backup:19.1.0` restores into PostgreSQL 19 or newer. Restoring it into a server pinned to PostgreSQL 18 can print `unrecognized configuration parameter` errors on `SET` lines, which `psql` skips; to keep backups that load cleanly into 18, set `backup.image: ghcr.io/controlplane-com/backup-images/postgres-backup:18.1.0`.
 
