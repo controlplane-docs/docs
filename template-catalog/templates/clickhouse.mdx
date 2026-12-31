@@ -244,7 +244,7 @@ With the prerequisites in place, install into your existing GVC. The default pro
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/clickhouse \
-  --version 3.2.1 --gvc GVC_NAME \
+  --version 3.3.1 --gvc GVC_NAME \
   --set database.credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set aws.bucket=BUCKET_NAME \
   --set aws.region=BUCKET_REGION \
@@ -389,7 +389,7 @@ With a bucket provider, the volume sets hold metadata and Keeper state, not tabl
 
 ```yaml
 server:
-  image: clickhouse/clickhouse-server:25.10
+  image: clickhouse/clickhouse-server:26.8.80.15
   resources:
     cpu: 2
     memory: 2Gi
@@ -400,7 +400,7 @@ server:
 
 # ─── Keeper (cluster modes only) ──────────────────────────────────────────────
 keeper: # cluster modes only
-  image: clickhouse/clickhouse-keeper:25.10
+  image: clickhouse/clickhouse-keeper:26.8.80.15
   resources:
     cpu: 2
     memory: 2Gi
@@ -422,6 +422,18 @@ keeper: # cluster modes only
 <Note>
 **With `workload-list`, list only your clients.** The server and Keeper reach each other over the same internal firewall, so the chart adds this release's own server and Keeper workloads to every list it renders. Access changes can take a few minutes to take effect.
 </Note>
+
+### Health Checks and Logs
+
+- The server has readiness and liveness probes on `GET /ping` at port `8123`. The check needs no credentials and does not depend on Keeper.
+- Keeper has probes based on its `ruok` command. They never wait for quorum, so a member waiting for its peers stays reachable to them, and a hung Keeper is taken out of service and restarted.
+- The server and Keeper log to stderr, so their errors appear in `cpln logs`:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-clickhouse-server"}' --limit 50 --since 30m
+```
+
+If the server exits before it accepts connections (for example on a table or setting it refuses to load), the start script logs a `FATAL` line, the container restarts and the workload is not ready. See [Troubleshooting](#troubleshooting).
 
 ## Connecting
 
@@ -580,6 +592,8 @@ keeper:
 
 Every server and Keeper restarts, in every location at once, so queries fail for a few minutes.
 
+This command installs 3.2.1, which keeps ClickHouse 25.10. To move to the current version afterwards, follow [Upgrading from 3.2.x or Earlier](#upgrading-from-3-2-x-or-earlier).
+
 Afterwards the GVC belongs to you, not the release: `cpln helm uninstall` leaves it in place, and you delete it with `cpln gvc delete OLD_GVC_NAME`. Details: [the keep-gvc script documentation](https://github.com/controlplane-com/templates/blob/main/scripts/README.md).
 
 ### Upgrading from 2.x
@@ -646,6 +660,30 @@ Any removed key still present in your values is refused at render with a message
 
 Nothing to change in your values. The upgrade turns on daily volume snapshots (`volumeset.snapshots`), kept 7 days; earlier versions never scheduled any. Set `volumeset.snapshots.schedule: ""` to keep them off. The cloud identity also no longer attaches the `cpln-connector` AWS policy: only your own bucket-scoped policy is attached, and it is all the workload needs.
 
+### Upgrading from 3.2.x or Earlier
+
+3.3.0 moves ClickHouse from 25.10 to 26.8 LTS. Your values need no changes unless you set `server.image` or `keeper.image`, which take precedence over the new defaults.
+
+<Warning>
+**The upgrade is one-way.** ClickHouse 25.10 cannot read the data parts that 26.8 writes, so upgrading back to an earlier chart version does not undo it. Back up first, with `BACKUP DATABASE ... TO S3(...)` as under [Backing Up](#backing-up), or with `provider: local` a volume set snapshot.
+</Warning>
+
+Before upgrading:
+
+- Remove what 26.8 no longer loads: `LIVE VIEW`s, columns of the old `Object` type, `Lazy` databases, `DEFLATE_QPL` and `ZSTD_QAT` codecs and `hypothesis` indexes. The full list is under "Backward Incompatible Change" in the [ClickHouse changelog](https://clickhouse.com/docs/whats-new/changelog) for each release from 25.11 to 26.8.
+- Note the changed query defaults: small inserts are batched as async inserts, `max_insert_threads` follows the CPU count, and date-time strings parse in `best_effort` mode. `SET compatibility = '25.10'` in a session restores the old defaults.
+- Give `s3()` queries and `S3` tables created in SQL explicit credentials. From ClickHouse 26.7 they no longer use the workload's cloud identity. The `aws` storage disk is configured by the chart and keeps using the identity.
+- On x86, 26.8 needs a CPU with AVX2. Current AWS, GCP and Azure x86 instance types have it; check older self-managed hardware.
+
+```bash
+cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/clickhouse \
+  --version 3.3.1 --gvc GVC_NAME -f values.yaml
+```
+
+### Upgrading from 3.3.0
+
+3.3.1 upgrades in place with no values changes. The server and Keeper gain the probes under [Health Checks and Logs](#health-checks-and-logs) and log to stderr, and a server that dies before accepting connections makes the container exit with a `FATAL` line and restart.
+
 ### Scaling and Availability
 
 - `locations[].replicas` adds replicas to a shard; adding locations adds shards. A location's position in `locations` is its shard number and the first three host Keeper, so settle the topology before loading data — existing replicated table paths and macros are derived from that position.
@@ -673,6 +711,17 @@ Nothing to change in your values. The upgrade turns on daily volume snapshots (`
     ```
 
     **Fix:** create the secret as in [Prerequisites](#prerequisites). The deployment recovers on its own within several minutes, or run `cpln workload force-redeployment RELEASE_NAME-clickhouse-server --gvc GVC_NAME`.
+  </Accordion>
+  <Accordion title="Container restarts with FATAL: clickhouse-server exited with status N">
+    **Symptom:** the server container restarts, the workload is not ready, and its logs show:
+
+    ```text
+    [clickhouse] FATAL: clickhouse-server exited with status N before accepting connections. Its error is in the lines above.
+    ```
+
+    **Cause:** ClickHouse refused to start, for example on a table or a setting it cannot load.
+
+    **Fix:** read ClickHouse's own error above that line with `cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-clickhouse-server"}' --limit 50 --since 30m`, then correct the table or setting it names.
   </Accordion>
   <Accordion title="Container exits with FATAL: locations declared in values are not in GVC">
     **Symptom:** the install succeeds, but a fresh node restarts repeatedly with this in its logs:
@@ -770,6 +819,8 @@ Nothing to change in your values. The upgrade turns on daily volume snapshots (`
 - **Switch storage providers (including to or from `local`) with a fresh install, not an upgrade.**
 - **Renaming `clusterName` orphans existing `Distributed` tables** (`Code: 701`). Recreate them after a rename.
 - **A `helm upgrade` restarts every replica in every location at once.** Plan it as a query interruption.
+- **The move to ClickHouse 26.8 (chart 3.3.0) is one-way.** Back up before upgrading from 3.2.x or earlier; see [Upgrading from 3.2.x or Earlier](#upgrading-from-3-2-x-or-earlier).
+- **`s3()` queries and `S3` tables created in SQL need explicit credentials**; they do not use the workload's cloud identity.
 - **Uninstalling deletes the volume sets** (a final snapshot is kept) but leaves your bucket and your secrets in place.
 
 ## External References
