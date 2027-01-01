@@ -1,13 +1,13 @@
 ---
 title: MongoDB
 icon: /template-catalog/templates/icons/mongodb.png
-description: Deploy a single-replica MongoDB document database on Control Plane with persistent storage, optional external access and scheduled mongodump backups to S3 or GCS. A dictionary secret holding the database credentials must exist before you install.
-keywords: ['mongo', 'nosql', 'json db', 'document store', 'mongosh', 'mongorestore', 'aggregation', 'documentdb alternative', 'atlas alternative', 'schema-free', 'dictionary secret', 'db.changeUserPassword', 'authSource', 'database template']
+description: Single-replica MongoDB on a persistent volume, with optional external access, verified scheduled backups to S3, GCS or a volume set, and a restore job. A dictionary secret holding the database credentials must exist before you install.
+keywords: ['mongo', 'nosql', 'json db', 'document store', 'mongosh', 'mongorestore', 'aggregation', 'documentdb alternative', 'atlas alternative', 'schema-free', 'dictionary secret', 'db.changeUserPassword', 'authSource', 'database template', 'mongodb 9.0', 'mongodb backup', 'mongodb restore', 'capacity ai', 'volume set backup']
 ---
 
 ## Overview
 
-MongoDB is a document-oriented NoSQL database for flexible, schema-free data. This template deploys one MongoDB 8 instance (`mongo:8.3.18`) on a persistent volume, reachable from other workloads in your [GVC](/reference/gvc) and optionally from the internet through a direct load balancer, with optional scheduled `mongodump` backups to AWS S3 or GCS.
+MongoDB is a document-oriented NoSQL database for flexible, schema-free data. This template deploys one MongoDB 9.0 instance (`mongo:9.0.9`) on a persistent volume, reachable from other workloads in your [GVC](/reference/gvc) and optionally from the internet through a direct load balancer, with optional scheduled, verified `mongodump` backups to an S3 or GCS bucket or a shared volume set, plus a restore job you start on demand.
 
 Database credentials are **not** template values. MongoDB reads its username, password and database name from a dictionary secret you create before installing, so no password passes through Helm or lands in the release.
 
@@ -25,12 +25,13 @@ This template runs exactly one MongoDB replica. Do not scale it up: additional r
 |---|---|---|---|
 | Workload | `RELEASE_NAME-mongo` | MongoDB server (stateful, 1 replica, port `27017`) | — |
 | Volume set | `RELEASE_NAME-mongo-vs` | Data directory mounted at `/data/db`, with optional autoscaling | — |
-| Identity | `RELEASE_NAME-mongo-identity` | Identity the workloads run as; carries the Cloud Account binding when backups are on | — |
-| Policy | `RELEASE_NAME-mongo-policy` | Grants the identity `reveal` on your credentials secret (and the backup config secret) | — |
-| Secret | `RELEASE_NAME-mongo-config` | Dictionary holding only the backup bucket and region — no credentials | `backup.enabled: true` |
-| Workload | `RELEASE_NAME-mongo-backup` | Cron job running `mongodump` on a schedule | `backup.enabled: true` |
+| Identity | `RELEASE_NAME-mongo-identity` | Shared by the database, backup and restore workloads; carries the Cloud Account binding when backups go to S3 or GCS | — |
+| Policy | `RELEASE_NAME-mongo-policy` | Grants the identity `reveal` on your credentials secret | — |
+| Workload | `RELEASE_NAME-mongo-backup` | Scheduled, verified `mongodump` to S3, GCS or a volume set (cron) | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-db-restore` | Replays a verified backup into this release's database (cron, suspended; you start it) | `backup.enabled: true` |
+| Volume set | `RELEASE_NAME-mongo-dumps` | Holds the backups on a shared file system; kept on uninstall by default | `backup.enabled: true` and `backup.provider: volume` without `backup.volume.existingVolumeset` |
 
-The template creates no credential secret of its own. The username, password and database name live only in the secret you create.
+The template creates no secret of its own. The username, password and database name live only in the secret you create.
 
 ## Prerequisites
 
@@ -73,7 +74,7 @@ secret is added or the reference to the secret removed.
 Use `get-deployments` — plain `cpln workload get` has no `versions` key. Once the secret exists the deployment recovers on its own after several minutes, or run `cpln workload force-redeployment RELEASE_NAME-mongo --gvc GVC_NAME` to skip the wait.
 </Warning>
 
-Backups need a bucket and a Control Plane Cloud Account before they can be enabled — see [Backing Up](#backing-up). Nothing else is required.
+Backups are optional. To a bucket they need the bucket and a Control Plane Cloud Account; to a [volume set](#volume-set-no-bucket) they need nothing. See [Backing Up](#backing-up). Nothing else is required.
 
 ## Installation
 
@@ -81,7 +82,7 @@ Create the [prerequisite secret](#prerequisites), then install with the name of 
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mongodb \
-  --version 1.6.1 --gvc GVC_NAME \
+  --version 2.0.0 --gvc GVC_NAME \
   --set config.credentialsSecretName=SECRET_NAME
 ```
 
@@ -114,14 +115,22 @@ Each block below is the shipped default for that part of `values.yaml`.
 ### Image and Resources
 
 ```yaml
-image: mongo:8.3.18
+image: mongo:9.0.9 # MongoDB 9.0 starts only on data at feature compatibility version (FCV) 8.3; see "Upgrading from 1.6.x" in the README
 
 resources:
   minCpu: 200m
   minMemory: 256Mi
   maxCpu: 500m
   maxMemory: 512Mi
+
+capacityAI: false # true: the platform sizes the database from its usage, between the min and max above
 ```
+
+Move one MongoDB release series at a time (8.3 to 9.0), each after raising the feature compatibility version. `capacityAI` applies to the database workload only. Turning it on or off restarts the database.
+
+<Note>
+With `capacityAI: false`, a `minCpu` below a quarter of `maxCpu` is rejected when the workload is applied, so raise `minCpu` together with `maxCpu`. With `capacityAI: true` the CPU minimum can be more than 4 times below the maximum.
+</Note>
 
 ### Credentials
 
@@ -161,9 +170,9 @@ The schedule is a 5-field cron in UTC with a single fixed minute: the platform t
 ### Internal Access
 
 ```yaml
-internalAccess: # Sets the internal firewall scope - if set to none, replicas will not be able to reach each other
+internalAccess: # Which workloads may reach MongoDB on port 27017
   type: same-gvc # options: none, same-gvc, same-org, workload-list
-  workloads:  # Note: can only be used if type is same-gvc or workload-list
+  workloads:  # only with same-gvc or workload-list. With workload-list and backups on, list RELEASE_NAME-mongo-backup and RELEASE_NAME-db-restore too
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
@@ -174,6 +183,8 @@ internalAccess: # Sets the internal firewall scope - if set to none, replicas wi
 | `same-gvc` | Every workload in the same GVC |
 | `same-org` | Every workload in the organization |
 | `workload-list` | Only the workloads listed under `workloads` |
+
+When backups are on, the backup and restore jobs connect to the database like any other workload. With `workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-mongo-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`. With `none` neither job can connect.
 
 A change to `internalAccess` can take a few minutes to take effect; re-test rather than trusting the first response.
 
@@ -191,14 +202,14 @@ When `true`, MongoDB is exposed on the internet on TCP port `27017` through a [d
 ```yaml
 backup:
   enabled: false
-  image: ghcr.io/controlplane-com/backup-images/mongo-backup:8.0.1
+  image: ghcr.io/controlplane-com/backup-images/mongo-backup:9.0.0 # MongoDB Database Tools 100.20, for MongoDB 9.0 and earlier
   schedule: "0 2 * * *"   # daily at 2am UTC
 
   resources:
     cpu: 100m
     memory: 128Mi
 
-  provider: aws # Options: aws or gcp
+  provider: aws # options: aws, gcp, volume
 
   aws:
     bucket: my-backup-bucket
@@ -211,9 +222,21 @@ backup:
     bucket: my-backup-bucket
     cloudAccountName: my-backup-cloudaccount
     prefix: mongodb/backups # folder name where your backups will be stored
+
+  volume: # a shared volume set in this GVC, instead of a bucket (provider: volume)
+    capacity: 10 # GiB (minimum is 10)
+    keepOnUninstall: true # keep the dump volume set, and the backups on it, when the release is uninstalled
+    existingVolumeset: "" # mount this volume set instead of creating one
+
+  retention: # provider volume only: the backup job deletes old backups after each backup
+    keepDaily: 7 # the newest backup of each of the last 7 days that have one
+    keepWeekly: 4 # the newest backup of each of the last 4 weeks that have one
+    maxAgeHours: 36 # safety limit: delete only when the newest verified backup is newer than this
 ```
 
-The bucket and Cloud Account must exist first — see [Backing Up](#backing-up) for the per-provider steps and the IAM policy.
+Set `backup.provider` to `aws`, `gcp` or `volume`. The `aws` and `gcp` sections apply to that provider; `volume` and `retention` apply to the volume set destination only. The setup for each destination is under [Backing Up](#backing-up).
+
+A `backup.image` older than `9.0.0` cannot use the `volume` destination or the restore job.
 
 ## Connecting
 
@@ -228,6 +251,8 @@ The user lives in the `admin` database, so connection strings must carry `authSo
 ```text
 mongodb://USERNAME:PASSWORD@RELEASE_NAME-mongo.GVC_NAME.cpln.local:27017/DATABASE?authSource=admin
 ```
+
+A password with `@`, `:`, `/`, `?`, `#` or `%` must be percent-encoded in a connection string. The backup and restore jobs need no encoding.
 
 Verify the server from inside the container. The credentials are already in its environment, so nothing is typed on the command line:
 
@@ -250,7 +275,58 @@ mongosh "mongodb://USERNAME:PASSWORD@127.0.0.1:27017/?authSource=admin"
 
 ### Backing Up
 
-When `backup.enabled` is `true`, the `RELEASE_NAME-mongo-backup` cron workload runs `mongodump` on `backup.schedule`, authenticating with the username and password from your credentials secret. Each run writes one gzip-compressed archive of **every database on the instance** — not only the one named in your secret — to `PREFIX/mongo-YYYY-MM-DDTHH-MM-SSZ.archive.gz` in your bucket. Backups do not delete older archives; manage retention with a bucket lifecycle rule. `backup.schedule` is a standard 5-field cron in UTC; schedules that start with `*`, such as `"*/5 * * * *"`, are accepted.
+Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that destination's setup first. A bucket and its Cloud Account must exist before you enable the backup; a volume set needs nothing created first.
+
+Each run writes one `mongodump` archive of **every database on the instance**, with its indexes, gzip-compressed, as `mongo-TIMESTAMP.archive.gz`: under `backup.PROVIDER.prefix` in your bucket, or in the folder `RELEASE_NAME-mongo` on the volume set. `backup.schedule` is a 5-field cron in UTC.
+
+Each backup is checked while it is written. Once the stored copy is verified, the job writes `mongo-TIMESTAMP.archive.gz.manifest.json` next to it. Only a dump with a manifest counts as a verified backup.
+
+To run a backup now, start the job yourself:
+
+```bash
+cpln workload cron start RELEASE_NAME-mongo-backup --gvc GVC_NAME --location LOCATION_NAME
+```
+
+A successful run logs `Backup completed successfully`:
+
+```bash
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-mongo-backup"}' --limit 50 --since 24h
+```
+
+#### Volume Set (No Bucket)
+
+With `backup.provider: volume` the backups go to a shared volume set in the same GVC, `RELEASE_NAME-mongo-dumps`, which the template creates. Each dump and its manifest are written to the folder `RELEASE_NAME-mongo` on it. No bucket, cloud account or credential is involved, and the backup job has no outbound internet access.
+
+```yaml
+backup:
+  enabled: true
+  provider: volume
+  volume:
+    capacity: 10
+```
+
+- **The backup job deletes old backups itself.** After each verified backup it keeps the newest verified backup of each of the `backup.retention.keepDaily` most recent days that have one and of each of the `keepWeekly` most recent weeks that have one, and deletes the other verified backups. Retention is always on for this destination, and a dump without a manifest is never deleted.
+- **`maxAgeHours` is a safety limit.** The job deletes nothing unless the newest verified backup is newer than that.
+- **Size it for the backups you keep.** With the defaults and a daily schedule that is up to 11 dumps. Nothing is deleted until backups exist on `keepDaily` different days. For a volume set the template created, each run logs `Volume usage: N MiB of N GiB` and warns from 80%. A full volume refuses the write, and the backup fails without leaving a partial dump.
+- **Grow a volume with the CLI.** Raising `backup.volume.capacity` alone only sizes a new volume, so expand the existing one (size in GiB) and set the value to the same number:
+
+```bash
+cpln volumeset expand RELEASE_NAME-mongo-dumps --gvc GVC_NAME --new-size 20 --location LOCATION_NAME --volume-index 0
+```
+
+- **The volume set outlives the release.** With `backup.volume.keepOnUninstall: true` (the default), `cpln helm uninstall` leaves it in the GVC, and it is billed until you delete it:
+
+```bash
+cpln volumeset delete RELEASE_NAME-mongo-dumps --gvc GVC_NAME
+```
+
+- **Reuse a volume set with `backup.volume.existingVolumeset`.** The template then creates none and mounts the one you name. Use it to install again after an uninstall (an install under the same release name fails while the kept volume set exists, unless you set this), and to [restore another release's backups](#with-the-restore-job) into a new one. A release never deletes a volume set it mounts this way.
+
+<Warning>
+**A bucket is the safer place for production backups.** Deleting the GVC deletes the volume set and every dump on it, the volume takes no snapshots, and nothing stops a job that mounts it from deleting dumps. In a GVC with several locations each location has its own volume, so a restore sees the dumps of the location it runs in. A BYOK location needs shared storage set up before it can hold a shared volume set.
+</Warning>
+
+#### Bucket Setup
 
 <Steps>
   <Step title="AWS S3">
@@ -295,15 +371,9 @@ When `backup.enabled` is `true`, the `RELEASE_NAME-mongo-backup` cron workload r
   </Step>
 </Steps>
 
-Check a run with the container logs of the cron workload; a successful run ends with `[INFO] Backup completed: mongo-....archive.gz`:
-
-```bash
-cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-mongo-backup"}' --limit 50 --since 24h
-```
-
 #### Backup retention
 
-The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
+With `backup.provider: volume` the backup job [prunes old backups itself](#volume-set-no-bucket); the rest of this section is for buckets. On a bucket the backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy with its manifest next to it, so one rule covers both and expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
 
 The rules below use the default prefix `mongodb/backups/`; change it if you changed `backup.<provider>.prefix`.
 
@@ -333,11 +403,55 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-The archive is a `mongodump --archive --gzip` file, so it is restored with `mongorestore --gzip --archive`. The `mongo:8.3.18` image already contains `mongorestore`, and the container already holds the credentials in its environment, so the restore runs inside the database container. Raw binary cannot pass through `cpln workload exec` intact, so the archive is base64-encoded on the way in.
+Restore with the [restore job](#with-the-restore-job) the release includes, or replay a dump [by hand](#by-hand).
 
-<Note>
-This procedure matches how the backup job writes its archives and the tools present in the shipped images, but it has not been rehearsed against a live install of this template. Rehearse it on a throwaway release before you depend on it.
-</Note>
+#### With the Restore Job
+
+When backups are on, the release has a suspended cron workload, `RELEASE_NAME-db-restore`, for every destination. It never runs on its own. Start it to replay a backup into this release's database, then read the result and the log:
+
+```bash
+cpln workload cron start RELEASE_NAME-db-restore --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron get RELEASE_NAME-db-restore --gvc GVC_NAME
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-db-restore"}' --limit 50 --since 30m
+```
+
+The job picks the newest verified backup, reads it in full and compares its size and checksum with the manifest, and only then replays it with `mongorestore`. The run is `Successful` and the log ends with `RESTORE COMPLETE` when every document was restored; otherwise the last line is `RESTORE FAILED:` with the reason. It needs backup image `9.0.0` or later (the default).
+
+- **It restores into an empty server.** If any database other than `admin`, `config` and `local` already holds a collection, the job refuses. Restore into a new release, or drop those databases first.
+- **A backup restores into the same MongoDB release series or a newer one.** A dump from a newer series is refused.
+- **Databases come back under the names they had.** Use the same `database` value in a new release's secret.
+- **Users and roles are not restored.** The release keeps its own user and password; users you created with `createUser` must be created again.
+- **The job connects like any other workload.** With `internalAccess.type: workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`; with `none` it cannot connect.
+
+Add `--env NAME=VALUE` to the `cron start` command to change what is restored. None of these is required for a default restore:
+
+| Variable | Use |
+|---|---|
+| `RESTORE_DUMP` | The backup to restore, by file name, such as `mongo-TIMESTAMP.archive.gz`. Default: the newest verified backup. |
+| `RESTORE_FROM` | Read another release's backups: `OLD_RELEASE-mongo` on a dump volume set this release mounts, or another `prefix` in the same bucket. |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a backup that has no manifest. It must still be a complete archive. The job never picks a backup without a manifest by itself. |
+| `RESTORE_ALLOW_NONEMPTY` | `true` restores into a server that holds collections. Each collection in the backup replaces the collection of the same name; other collections are kept. |
+
+**Restore another release's volume backups into a new release**, for example after an uninstall. Install the new release with the old dump volume set, wait until the database is ready, then start its restore job with the old release's folder:
+
+```bash
+cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/mongodb \
+  --version 2.0.0 --gvc GVC_NAME \
+  --set config.credentialsSecretName=SECRET_NAME \
+  --set backup.enabled=true --set backup.provider=volume \
+  --set backup.volume.existingVolumeset=OLD_RELEASE-mongo-dumps
+
+cpln workload cron start NEW_RELEASE-db-restore --gvc GVC_NAME --location LOCATION_NAME \
+  --env RESTORE_FROM=OLD_RELEASE-mongo
+```
+
+The new release then writes its own backups to its own folder on the same volume set, and its retention never deletes the old release's dumps.
+
+Releases that share a bucket `prefix` share its backups, and the newest one may come from another release. Give each release its own `prefix`, or name the backup with `RESTORE_DUMP`.
+
+#### By Hand
+
+The archive is a `mongodump --archive --gzip` file. The `mongo:9.0.9` image contains `mongorestore`, and the container holds the credentials in its environment, so the restore runs inside the database container. Binary data cannot pass through `cpln workload exec` intact, so the archive is base64-encoded on the way in. These steps start from a bucket; restore a volume set backup with the restore job. Rehearse a manual restore on a throwaway release before you depend on it.
 
 <Steps>
   <Step title="Download the archive">
@@ -358,11 +472,11 @@ This procedure matches how the backup job writes its archives and the tools pres
     The file sits on the container's ephemeral disk, not on the data volume; check that `ls -l /tmp/restore.archive.gz` reports the same size as your download before continuing.
   </Step>
   <Step title="Restore">
-    By default `mongorestore` adds the archive's documents to the existing collections and keeps any document whose `_id` already exists. Add `--drop` to replace each collection with the backup's contents, or `--nsInclude` to restore a single database or collection; see the [mongorestore reference](https://www.mongodb.com/docs/database-tools/mongorestore/) for both.
+    By default `mongorestore` adds the archive's documents to the existing collections and keeps any document whose `_id` already exists. Add `--drop` to replace each collection with the backup's contents, or `--nsInclude` to restore a single database or collection. The two `--nsExclude` options keep this server's own users and roles.
 
     ```bash
     cpln workload exec RELEASE_NAME-mongo --gvc GVC_NAME -- sh -c \
-      'mongorestore --gzip --archive=/tmp/restore.archive.gz --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin && rm /tmp/restore.archive.gz'
+      'mongorestore --gzip --archive=/tmp/restore.archive.gz --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --nsExclude="admin.*" --nsExclude="config.*" && rm /tmp/restore.archive.gz'
     ```
   </Step>
   <Step title="Verify">
@@ -382,7 +496,7 @@ The password in the secret is only read on first boot, so a rotation happens ins
     ```
   </Step>
   <Step title="Update the secret">
-    Set the `password` entry of your [dictionary secret](/guides/create-secret/dictionary) to the new value, so that applications reading the secret and the backup job authenticate with it.
+    Set the `password` entry of your [dictionary secret](/guides/create-secret/dictionary) to the new value, so that applications reading the secret and the backup and restore jobs authenticate with it.
   </Step>
   <Step title="Redeploy the workload">
     A running replica keeps the environment it started with; updating the secret does not restart it. Force a redeployment so the container's environment — which the commands on this page rely on — matches the secret:
@@ -396,6 +510,8 @@ The password in the secret is only read on first boot, so a rotation happens ins
 ### Upgrading from Earlier Versions
 
 Template version 1.4.0 removed `config.username` and `config.password` as values: credentials became the prerequisite secret described above. Version 1.4.1 narrows the AWS backup permissions. Both upgrade in place; neither changes the data on the volume.
+
+Releases on these versions run MongoDB 8.2, so apply the changes below together with the two-stage upgrade in [Upgrading from 1.5.0 or Earlier](#upgrading-from-1-5-0-or-earlier). Releases on 1.1.x or older cannot be upgraded in place.
 
 #### From 1.1.x or older
 
@@ -419,6 +535,8 @@ them from your values. See Prerequisites in the README.
 ```
 </Warning>
 
+If the upgrade then stays at "transitioning to version ..." with `not allowed to reveal the secret` in the deployment status, run `cpln workload force-redeployment RELEASE_NAME-mongo --gvc GVC_NAME`.
+
 <Steps>
   <Step title="Read the credentials the database already uses">
     Credentials are written into the data directory the first time the volume is initialized, so an existing database keeps whatever it was created with. Recover them from your current values file, or from the secret the old version created — **before** upgrading:
@@ -439,24 +557,41 @@ them from your values. See Prerequisites in the README.
 </Steps>
 
 <Warning>
-**`RELEASE_NAME-mongo-config` no longer holds credentials.** From 1.4.0 it is created only when `backup.enabled: true`, and holds nothing but the bucket and region. Anything outside this release that read the username or password from it by name — another workload's environment, a policy, or a parent chart bundling MongoDB as a subchart — must be pointed at the secret you create instead. A reference to a key that no longer exists does not fail loudly; it wedges the referring workload silently.
+**`RELEASE_NAME-mongo-config` no longer holds credentials.** From 1.4.0 it holds no credentials, and from 2.0.0 the template does not create it. Anything outside this release that read the username or password from it by name — another workload's environment, a policy, or a parent chart bundling MongoDB as a subchart — must be pointed at the secret you create instead. A reference to a key that no longer exists does not fail loudly; it wedges the referring workload silently.
 </Warning>
 
 #### From 1.4.0 with AWS backups
 
 Version 1.4.1 removes `aws::ReadOnlyAccess` from the backup identity. That AWS managed policy granted read access to **every bucket in your AWS account** and contained no write actions, so it never carried the backup itself — but it was silently supplying any read action your bucket-scoped policy happened to omit. Before upgrading, make sure your IAM policy contains the full action list under [Backing Up](#backing-up); if it already matches, no action is needed. From 1.5.0 the identity carries your bucket-scoped policy only.
 
-### Upgrading from 1.5.0
+### Upgrading from 1.5.0 or Earlier
 
-Version 1.6.0 moves MongoDB from 8.2.3 to 8.3.18. MongoDB 8.2 reached end of life on 2026-07-31, and 8.3 receives security fixes until 2029-10-31. Versions 1.1.0 to 1.5.0 all run 8.2.3, so the same steps apply to each (1.1.x first needs the move described under [From 1.1.x or older](#from-1-1-x-or-older)). MongoDB 8.3 starts on an 8.2 data directory; the feature compatibility version (FCV) stays at `8.2` until you raise it.
+Versions 1.1.0 to 1.5.0 run MongoDB 8.2.3, and MongoDB 9.0 does not start on their data (1.1.x first needs the move described under [From 1.1.x or older](#from-1-1-x-or-older)). Upgrade in two stages:
+
+1. Remove `image` and `backup.image` from your values if you set them, and upgrade to 2.0.0 with the MongoDB 8.3 image:
+
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mongodb \
+     --version 2.0.0 --gvc GVC_NAME -f values.yaml \
+     --set image=mongo:8.3.18
+   ```
+
+2. Read the feature compatibility version (FCV) and raise it from `8.2` to `8.3`, using steps 2 and 3 of [Upgrading from 1.6.x](#upgrading-from-1-6-x).
+3. Run the upgrade again without `--set image=mongo:8.3.18`, then finish with step 5 of that section.
+
+Upgrading from 1.4.2 or earlier also turns on daily volume snapshots. Set `volumeset.snapshots.schedule: ""` to keep them off.
+
+### Upgrading from 1.6.x
+
+Version 2.0.0 moves MongoDB from 8.3.18 to 9.0.9. **MongoDB 9.0 starts only on data whose feature compatibility version (FCV) is `8.3`.** A release installed on 1.6.x is at `8.3` already; a release that was upgraded to 1.6.x from 1.5.0 or earlier is at `8.2` until you raise it.
 
 1. Take a backup: a volume snapshot, or a `mongodump` (see [Backing Up](#backing-up)).
 
    ```bash
-   cpln volumeset snapshot create RELEASE_NAME-mongo-vs --snapshot-name before-mongo-8-3 --gvc GVC_NAME
+   cpln volumeset snapshot create RELEASE_NAME-mongo-vs --snapshot-name before-mongo-9-0 --gvc GVC_NAME
    ```
 
-2. Check that the FCV is `8.2`. If it is lower, raise it to `8.2` on your current version first (step 4 with `"8.2"`).
+2. Read the FCV.
 
    ```bash
    cpln workload exec RELEASE_NAME-mongo --gvc GVC_NAME --container mongo -- \
@@ -464,8 +599,7 @@ Version 1.6.0 moves MongoDB from 8.2.3 to 8.3.18. MongoDB 8.2 reached end of lif
      --eval 'db.adminCommand({getParameter: 1, featureCompatibilityVersion: 1}).featureCompatibilityVersion.version'
    ```
 
-3. Upgrade the release to 1.6.0 with the same values. The replica restarts on 8.3.18 with the same data. While the FCV is still `8.2`, upgrading the release back to 1.5.0 returns it to 8.2.3.
-4. Once your applications work on 8.3, raise the FCV. After this, 1.5.0 no longer starts on the data: the container exits with code 62, and upgrading back to 1.6.0 brings it up again. A later upgrade to MongoDB 9.0 requires FCV `8.3`.
+3. If it is `8.2`, raise it to `8.3` while the database still runs MongoDB 8.3. After this, 1.5.0 no longer starts on the data.
 
    ```bash
    cpln workload exec RELEASE_NAME-mongo --gvc GVC_NAME --container mongo -- \
@@ -473,17 +607,33 @@ Version 1.6.0 moves MongoDB from 8.2.3 to 8.3.18. MongoDB 8.2 reached end of lif
      --eval 'db.adminCommand({setFeatureCompatibilityVersion: "8.3", confirm: true})'
    ```
 
-A new install of 1.6.0 starts at FCV `8.3`.
+4. Remove `image` and `backup.image` from your values if you set them, then upgrade. To start from the values of the running release, save them first:
 
-Upgrading from 1.4.2 or earlier also turns on daily volume snapshots. Set `volumeset.snapshots.schedule: ""` to keep them off.
+   ```bash
+   cpln helm get values RELEASE_NAME -o yaml > values.yaml
+   ```
 
-### Upgrading from 1.6.0
+   ```bash
+   cpln helm upgrade RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mongodb \
+     --version 2.0.0 --gvc GVC_NAME -f values.yaml
+   ```
 
-1.6.1 moves the backup job to the image `ghcr.io/controlplane-com/backup-images/mongo-backup:8.0.1`, rebuilt without the Brotli library affected by CVE-2026-111497 (on CISA's known-exploited list). No values change: upgrade with your existing values. If your values file sets `backup.image`, change it to that tag, or the job keeps running the old image.
+   The replica restarts on 9.0.9 with the same data and the FCV stays at `8.3`. While the FCV is `8.3`, upgrading the release back to 1.6.x returns it to 8.3.18.
+
+5. Once your applications work on 9.0, raise the FCV to `9.0` with the command of step 3 and `"9.0"` in place of `"8.3"`. After this, 1.6.x no longer starts on the data.
+
+If the database does not become ready after the upgrade and its log says `REFUSING TO START`, see [Troubleshooting](#troubleshooting).
+
+What else changes:
+
+- The backup image moves to `mongo-backup:9.0.0`, and a suspended [restore job](#with-the-restore-job) is added when backups are on. Your bucket settings and IAM policy stay the same.
+- Backups taken by earlier versions have no manifest: restore one with `RESTORE_DUMP` and `RESTORE_ALLOW_UNVERIFIED=true`.
+- The `RELEASE_NAME-mongo-config` secret is removed.
+- A new install of 2.0.0 starts at FCV `9.0`.
 
 ### Scaling and Availability
 
-The workload is pinned to one replica; raising the replica count is not supported and would produce isolated instances. Scale vertically with `resources`, and let the volume grow with `volumeset.autoscaling`. The data volume survives upgrades and restarts, and the template takes a final snapshot (retained 7 days) when the volume set is deleted. For failover and read scaling, use the [MongoDB Cluster](/template-catalog/templates/mongodb-cluster) template.
+The workload is pinned to one replica; raising the replica count is not supported and would produce isolated instances. It reports ready once MongoDB accepts connections. Scale vertically with `resources`, and let the volume grow with `volumeset.autoscaling`. The data volume survives upgrades and restarts, and the template takes a final snapshot (retained 7 days) when the volume set is deleted. For failover and read scaling, use the [MongoDB Cluster](/template-catalog/templates/mongodb-cluster) template.
 
 ### Troubleshooting
 
@@ -500,6 +650,21 @@ The workload is pinned to one replica; raising the replica count is not supporte
 
     **Fix:** Create the secret as shown in [Prerequisites](#prerequisites), then run `cpln workload force-redeployment RELEASE_NAME-mongo --gvc GVC_NAME` or wait several minutes for the deployment to recover on its own.
   </Accordion>
+  <Accordion title="The database is not ready after an upgrade and the log says REFUSING TO START">
+    **Symptom:** after an upgrade, `RELEASE_NAME-mongo` stays not ready and its log shows:
+
+    ```text
+    [mongo-guard] REFUSING TO START: the data on this volume is at a feature compatibility version (FCV) that ... does not accept (mongod exited 62).
+    ```
+
+    ```bash
+    cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-mongo"} |= "mongo-guard"' --since 15m
+    ```
+
+    **Cause:** the FCV of the data is not one this MongoDB image accepts; for 9.0 it must be `8.3`. Nothing on the volume was changed.
+
+    **Fix:** run the upgrade again with `--set image=mongo:8.3.18`, raise the FCV to `8.3` (steps 2 and 3 of [Upgrading from 1.6.x](#upgrading-from-1-6-x)), then upgrade once more without the image. Allow about 10 minutes for the replica with the 8.3 image to start.
+  </Accordion>
   <Accordion title="MongoServerError: Authentication failed after changing the secret">
     **Symptom:** Clients using the values currently in the secret are rejected with `MongoServerError: Authentication failed.`
 
@@ -515,11 +680,39 @@ The workload is pinned to one replica; raising the replica count is not supporte
     **Fix:** Create the prerequisite secret with the existing credentials, delete the two keys, set `config.credentialsSecretName`, and upgrade again.
   </Accordion>
   <Accordion title="Backup run fails with AccessDenied on the S3 upload">
-    **Symptom:** The cron workload's logs show `mongodump` finishing, then `An error occurred (AccessDenied) when calling the PutObject operation`.
+    **Symptom:** the backup run fails; its log shows `AccessDenied` from the upload and ends with `Backup FAILED: no manifest written`.
 
     **Cause:** The IAM policy named in `backup.aws.policyName` is missing an action, or its `Resource` does not match `backup.aws.bucket`. From 1.4.1 nothing else on the identity fills the gap.
 
     **Fix:** Update the policy to the full action list under [Backing Up](#backing-up) with both the bucket ARN and `BUCKET/*`, then wait for the next scheduled run and check its logs.
+  </Accordion>
+  <Accordion title="Backup to a volume set fails with a full disk">
+    **Symptom:** the backup run fails and its log shows that the volume has no space left or its quota is exceeded.
+
+    **Cause:** the dump volume is full.
+
+    **Fix:** expand it as in [Volume Set (No Bucket)](#volume-set-no-bucket). Raising `backup.volume.capacity` alone only sizes a new volume.
+  </Accordion>
+  <Accordion title="Restore fails with 'no verified backup'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: no verified backup in` followed by the folder or bucket path.
+
+    **Cause:** no dump with a manifest is in the folder the job reads. A new release that mounts an existing volume set looks in its own folder.
+
+    **Fix:** on a volume set, pass `--env RESTORE_FROM=OLD_RELEASE-mongo` (the message lists the other folders). To restore a dump that has no manifest, pass `--env RESTORE_DUMP=mongo-TIMESTAMP.archive.gz --env RESTORE_ALLOW_UNVERIFIED=true`.
+  </Accordion>
+  <Accordion title="Restore fails with 'the target already holds collections'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: the target already holds collections in DATABASE (N)`.
+
+    **Cause:** the server is not empty.
+
+    **Fix:** restore into a new release, or drop those databases first. `--env RESTORE_ALLOW_NONEMPTY=true` replaces the collections the backup holds.
+  </Accordion>
+  <Accordion title="Restore fails with 'cannot connect to the target server'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: cannot connect to the target server`.
+
+    **Cause:** the job cannot reach the database, or the credentials secret no longer matches the user stored in the database.
+
+    **Fix:** with `internalAccess.type: workload-list`, list both `//gvc/GVC_NAME/workload/RELEASE_NAME-mongo-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore`; do not use `none` with backups on. For a credentials mismatch, see [Rotating the Password](#rotating-the-password).
   </Accordion>
 </AccordionGroup>
 
@@ -529,8 +722,12 @@ The workload is pinned to one replica; raising the replica count is not supporte
 - **Do not scale above one replica.** More replicas are isolated instances, not a replica set — use [MongoDB Cluster](/template-catalog/templates/mongodb-cluster) for that.
 - **Credentials apply only on first boot.** Changing the secret later does not change the database; rotate inside MongoDB first, then update the secret and redeploy.
 - **Connection strings need `authSource=admin`.** The user is created in the `admin` database, not in the database named in your secret.
-- **Backups are full-instance dumps** written on a schedule with no retention policy of their own; use a bucket lifecycle rule to expire old archives.
-- **Uninstalling deletes the volume set.** A final snapshot is taken and retained for 7 days; the release's data is otherwise gone with it.
+- **MongoDB 9.0 needs data at FCV `8.3`.** Read [Upgrading from 1.6.x](#upgrading-from-1-6-x) before you upgrade an existing release.
+- **Backups to a bucket are never deleted by the template**; use a bucket lifecycle rule to expire old archives.
+- **The dump volume set of `backup.provider: volume` is kept on uninstall and keeps being billed** until you delete it. To install again under the same release name, set `backup.volume.existingVolumeset` to it.
+- **Use a bucket for production backups.** Deleting the GVC deletes a volume set and every dump on it.
+- **Turning `capacityAI` on or off restarts the database.**
+- **Uninstalling deletes the data volume set.** A final snapshot is taken and retained for 7 days; the release's data is otherwise gone with it.
 - **Firewall changes are not instant.** Allow a few minutes after changing `internalAccess` or `directLoadBalancer` before concluding a knob is broken.
 
 ## External References
