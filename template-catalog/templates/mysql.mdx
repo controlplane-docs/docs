@@ -1,13 +1,13 @@
 ---
 title: MySQL
 icon: /template-catalog/templates/icons/mysql.png
-description: Deploy a single-replica MySQL database on Control Plane with persistent storage, an optional phpMyAdmin console and scheduled backups to S3 or GCS. Two prerequisite secrets (application credentials and the root password) must exist before you install.
-keywords: ['mysql template', 'relational database', 'mariadb alternative', 'oltp', 'rdbms template', 'sql template', 'innodb', 'mysqldump', 'mysql client', 'database template', 'phpmyadmin', 'root password rotation', 'mysql backup', 'mysql restore']
+description: Single-replica MySQL on a persistent volume, with an optional phpMyAdmin console, verified scheduled backups to S3, GCS or a volume set, and a restore job. Two secrets (application credentials and the root password) must exist before you install.
+keywords: ['mysql template', 'relational database', 'mariadb alternative', 'oltp', 'rdbms template', 'sql template', 'innodb', 'mysqldump', 'mysql client', 'database template', 'phpmyadmin', 'root password rotation', 'mysql backup', 'mysql restore', 'capacity ai', 'volume set backup']
 ---
 
 ## Overview
 
-MySQL is the most widely used open-source relational database. This template deploys a single MySQL instance on a persistent volume, with an optional phpMyAdmin web console and an optional scheduled `mysqldump` to an S3 or GCS bucket.
+MySQL is the most widely used open-source relational database. This template deploys a single MySQL instance on a persistent volume, with an optional phpMyAdmin web console and optional scheduled, verified `mysqldump` backups to an S3 or GCS bucket or a shared volume set, plus a restore job you start on demand.
 
 Database credentials are **not** template values. MySQL reads the application credentials and the `root` password from two secrets you create before installing, so no password passes through Helm or lands in the release.
 
@@ -21,10 +21,12 @@ This template deploys into an existing [GVC](/reference/gvc) that you already ha
 |---|---|---|---|
 | Workload | `RELEASE_NAME-mysql` | MySQL server (stateful, 1 replica, TCP `3306`) | — |
 | Volume set | `RELEASE_NAME-mysql-vs` | `ext4` volume mounted at `/var/lib/mysql` holding all database data | — |
-| Identity | `RELEASE_NAME-mysql-identity` | Bound to the database and backup workloads; carries the Cloud Account binding when backups are enabled | — |
+| Identity | `RELEASE_NAME-mysql-identity` | Shared by the database, backup and restore workloads; carries the Cloud Account binding when backups go to S3 or GCS | — |
 | Policy | `RELEASE_NAME-mysql-policy` | Grants the identity `reveal` on exactly the two credential secrets you created | — |
 | Workload | `RELEASE_NAME-mysql-phpmyadmin` | phpMyAdmin console (serverless, HTTP `80`); has no identity and reads no secret | `phpMyAdmin.enabled: true` |
-| Workload | `RELEASE_NAME-mysql-backup` | Scheduled `mysqldump` to an S3 or GCS bucket (cron) | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-mysql-backup` | Scheduled, verified `mysqldump` to S3, GCS or a volume set (cron) | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-db-restore` | Replays a verified backup into this release's database (cron, suspended; you start it) | `backup.enabled: true` |
+| Volume set | `RELEASE_NAME-mysql-dumps` | Holds the backups on a shared file system; kept on uninstall by default | `backup.enabled: true` and `backup.provider: volume` without `backup.volume.existingVolumeset` |
 
 The template creates no secret of its own. Every credential lives in the prerequisite secrets described below.
 
@@ -63,10 +65,10 @@ Create both secrets **before** installing. The template refuses to render when e
 cpln workload get-deployments RELEASE_NAME-mysql --gvc GVC_NAME -o yaml
 ```
 
-Creating the missing secret repairs the deployment on its own after a few minutes, or run `cpln workload force-redeployment RELEASE_NAME-mysql --gvc GVC_NAME` to skip the wait.
+After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-mysql --gvc GVC_NAME`.
 </Warning>
 
-Backups additionally need a bucket and a Control Plane Cloud Account — see [Backing Up](#backing-up). Nothing else is required.
+Backups are optional. To a bucket they need the bucket and a Control Plane Cloud Account; to a [volume set](#volume-set-no-bucket) they need nothing. See [Backing Up](#backing-up). Nothing else is required.
 
 ## Installation
 
@@ -74,7 +76,7 @@ Install from the marketplace registry, passing the two secret names you created:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mysql \
-  --version 1.5.2 --gvc GVC_NAME \
+  --version 1.7.0 --gvc GVC_NAME \
   --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set rootPasswordSecretName=ROOT_SECRET_NAME
 ```
@@ -108,7 +110,7 @@ Or follow the instructions for your preferred method:
 ### Image
 
 ```yaml
-image: mysql:9 # any supported MySQL major works, including the backup feature (the backup image dumps whichever database is configured)
+image: mysql:9 # MySQL 8.0 and later work, including the backup feature (the backup image dumps whichever database is configured)
 ```
 
 ### Credentials
@@ -138,8 +140,16 @@ resources:
   minMemory: 128Mi
   maxMemory: 512Mi
 
+capacityAI: false # true: the platform sizes the database from its usage, between the min and max above
+
 timeoutSeconds: 15
 ```
+
+`capacityAI` applies to the database workload only. Turning it on or off restarts the database.
+
+<Note>
+With `capacityAI: false`, a `minCpu` below a quarter of `maxCpu` is rejected when the workload is applied, so raise `minCpu` together with `maxCpu`. With `capacityAI: true` the CPU minimum can be more than 4 times below the maximum.
+</Note>
 
 ### Internal Access
 
@@ -157,6 +167,8 @@ internalAccess: # Which workloads may reach MySQL on port 3306
 | `same-org` | Every workload in the same org |
 | `workload-list` | Only the workloads listed in `workloads` |
 
+When backups are on, the backup and restore jobs connect to the database like any other workload. With `workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-mysql-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`. With `none` neither job can connect.
+
 The database is never published to the internet by this template. Reach it from inside the GVC, through `cpln port-forward`, or from outside through your own proxy.
 
 ### Storage
@@ -169,7 +181,12 @@ volumeset:
     maxCapacity: 100 # Maximum capacity in GiB when autoscaling is enabled
     minFreePercentage: 10 # Minimum free percentage to trigger scaling when autoscaling is enabled
     scalingFactor: 1.2 # Scaling factor to determine how much to scale up when autoscaling is triggered
+  snapshots:
+    schedule: "0 3 * * *"    # volume snapshots, daily at 3am UTC; at most hourly; "" turns them off
+    retentionDuration: 7d    # how long each snapshot is kept
 ```
+
+Volume snapshots are on by default. `schedule` is a 5-field cron in UTC with a single fixed minute, because snapshots run at most hourly; the chart rejects anything more frequent. Set it to `""` to turn scheduled snapshots off. Deleting the volume set takes a final snapshot whatever the schedule.
 
 ### phpMyAdmin
 
@@ -199,14 +216,14 @@ The console holds no standing credential: it has no identity, no `reveal` grant,
 ```yaml
 backup:
   enabled: false
-  image: ghcr.io/controlplane-com/backup-images/mysql-backup:1.0.0 # compatible with all MySQL image versions
+  image: ghcr.io/controlplane-com/backup-images/mysql-backup:2.0.0 # MySQL 8.0 and later
   schedule: "0 2 * * *"   # daily at 2am UTC
 
   resources:
     cpu: 100m
     memory: 128Mi
 
-  provider: aws # Options: aws or gcp
+  provider: aws # options: aws, gcp, volume
 
   aws:
     bucket: my-backup-bucket
@@ -219,9 +236,21 @@ backup:
     bucket: my-backup-bucket
     cloudAccountName: my-backup-cloudaccount
     prefix: mysql/backups # folder name where your backups will be stored
+
+  volume: # a shared volume set in this GVC, instead of a bucket (provider: volume)
+    capacity: 10 # GiB (minimum is 10)
+    keepOnUninstall: true # keep the dump volume set, and the backups on it, when the release is uninstalled
+    existingVolumeset: "" # mount this volume set instead of creating one
+
+  retention: # provider volume only: the backup job deletes old backups after each backup
+    keepDaily: 7 # the newest backup of each of the last 7 days that have one
+    keepWeekly: 4 # the newest backup of each of the last 4 weeks that have one
+    maxAgeHours: 36 # safety limit: delete only when the newest verified backup is newer than this
 ```
 
-Set `backup.provider` to `aws` or `gcp` and fill in the matching section. The bucket, Cloud Account and permissions setup is under [Backing Up](#backing-up).
+Set `backup.provider` to `aws`, `gcp` or `volume`. The `aws` and `gcp` sections apply to that provider; `volume` and `retention` apply to the volume set destination only. The setup for each destination is under [Backing Up](#backing-up).
+
+A values file that sets `backup.image` to a version older than `2.0.0` keeps bucket backups working, but cannot use the `volume` destination or the restore job.
 
 ## Connecting
 
@@ -253,9 +282,50 @@ cpln workload exec RELEASE_NAME-mysql --gvc GVC_NAME -- sh -c 'MYSQL_PWD="$MYSQL
 
 ### Backing Up
 
-With `backup.enabled: true`, the `RELEASE_NAME-mysql-backup` cron workload connects as `root` and runs `mysqldump --databases DATABASE --single-transaction --set-gtid-purged=OFF` against the database named in your credentials secret, gzips the result and uploads it as `mysql-<UTC timestamp>.sql.gz` under `prefix` in your bucket. Nothing is kept locally and nothing is ever deleted from the bucket — retention is whatever your bucket's lifecycle rules say.
+Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that destination's setup first. A bucket and its Cloud Account must exist before you enable the backup; a volume set needs nothing created first.
 
-The bucket and the Cloud Account must exist before you enable it.
+Each run writes one consistent `mysqldump` of the database named in your credentials secret, gzip-compressed, as `mysql-TIMESTAMP.sql.gz`: under `backup.PROVIDER.prefix` in your bucket, or in the folder `RELEASE_NAME-mysql` on the volume set. It holds that database's tables, views, triggers, stored routines and events. It holds no user accounts. The job connects as `root`.
+
+Each backup is checked while it is written. Once the stored copy is verified, the job writes `mysql-TIMESTAMP.sql.gz.manifest.json` next to it. Only a dump with a manifest counts as a verified backup.
+
+To run a backup now, start the job yourself:
+
+```bash
+cpln workload cron start RELEASE_NAME-mysql-backup --gvc GVC_NAME --location LOCATION_NAME
+```
+
+#### Volume Set (No Bucket)
+
+With `backup.provider: volume` the backups go to a shared volume set in the same GVC, `RELEASE_NAME-mysql-dumps`, which the template creates. Each dump and its manifest are written to the folder `RELEASE_NAME-mysql` on it. No bucket, cloud account or credential is involved, and the backup job has no outbound internet access.
+
+```yaml
+backup:
+  enabled: true
+  provider: volume
+  volume:
+    capacity: 10
+```
+
+- **The backup job deletes old backups itself.** After each verified backup it keeps the newest verified backup of each of the `backup.retention.keepDaily` most recent days that have one and of each of the `keepWeekly` most recent weeks that have one, and deletes the other verified backups. Retention is always on for this destination, and a dump without a manifest is never deleted.
+- **`maxAgeHours` is a safety limit.** The job deletes nothing unless the newest verified backup is newer than that.
+- **Size it for the backups you keep.** With the defaults and a daily schedule that is up to 11 dumps. Nothing is deleted until backups exist on `keepDaily` different days. For a volume set the template created, each run logs `Volume usage: N MiB of N GiB` and warns from 80%. A full volume refuses the write, and the backup fails without leaving a partial dump.
+- **Grow a volume with the CLI.** Raising `backup.volume.capacity` alone only sizes a new volume, so expand the existing one (size in GiB) and set the value to the same number:
+
+```bash
+cpln volumeset expand RELEASE_NAME-mysql-dumps --gvc GVC_NAME --new-size 20 --location LOCATION_NAME --volume-index 0
+```
+
+- **The volume set outlives the release.** With `backup.volume.keepOnUninstall: true` (the default), `cpln helm uninstall` leaves it in the GVC, and it is billed until you delete it:
+
+```bash
+cpln volumeset delete RELEASE_NAME-mysql-dumps --gvc GVC_NAME
+```
+
+- **Reuse a volume set with `backup.volume.existingVolumeset`.** The template then creates none and mounts the one you name. Use it to install again after an uninstall (an install under the same release name fails while the kept volume set exists, unless you set this), and to [restore another release's backups](#with-the-restore-job) into a new one. A release never deletes a volume set it mounts this way.
+
+<Warning>
+**A bucket is the safer place for production backups.** Deleting the GVC deletes the volume set and every dump on it, the volume takes no snapshots, and nothing stops a job that mounts it from deleting dumps. In a GVC with several locations each location has its own volume, so a restore sees the dumps of the location it runs in. A BYOK location needs shared storage set up before it can hold a shared volume set.
+</Warning>
 
 #### AWS S3
 
@@ -300,14 +370,14 @@ The bucket and the Cloud Account must exist before you enable it.
 For an ad-hoc dump without the backup job, run `mysqldump` inside the database container and stream it out. The container already holds the root password and the database name as environment variables, and the stream is base64-encoded on both sides because `cpln workload exec` does not pass binary data through intact:
 
 ```bash
-cpln workload exec RELEASE_NAME-mysql --gvc GVC_NAME --container mysql --quiet -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump --user=root --databases "$MYSQL_DATABASE" --single-transaction --set-gtid-purged=OFF | gzip | base64' | base64 -d > mysql-backup.sql.gz
+cpln workload exec RELEASE_NAME-mysql --gvc GVC_NAME --container mysql --quiet -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump --user=root --databases "$MYSQL_DATABASE" --single-transaction --routines --events --hex-blob --set-gtid-purged=OFF | gzip | base64' | base64 -d > mysql-backup.sql.gz
 ```
 
-The file has the same format as the scheduled backups, so the restore below applies to both.
+The file holds the same content as a scheduled backup, so the [by hand](#by-hand) restore applies to both.
 
 #### Backup retention
 
-The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
+With `backup.provider: volume` the backup job [prunes old backups itself](#volume-set-no-bucket); the rest of this section is for buckets. On a bucket the backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy with its manifest next to it, so one rule covers both and expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
 
 The rules below use the default prefix `mysql/backups/`; change it if you changed `backup.<provider>.prefix`.
 
@@ -337,7 +407,56 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-The database is not reachable from the internet, so the dump is loaded from inside the database container. The `mysql:9` image ships `mysql`, `gunzip` and `base64`, and the container holds the root password as `MYSQL_ROOT_PASSWORD`, so you never type it.
+Restore with the [restore job](#with-the-restore-job) the release includes, replay a dump [by hand](#by-hand), or roll the whole data directory back to a [volume snapshot](#restoring-a-volume-snapshot).
+
+#### With the Restore Job
+
+When backups are on, the release has a suspended cron workload, `RELEASE_NAME-db-restore`, for every destination. It never runs on its own. Start it to replay a backup into this release's database, then read the result and the log:
+
+```bash
+cpln workload cron start RELEASE_NAME-db-restore --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron get RELEASE_NAME-db-restore --gvc GVC_NAME
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-db-restore"}' --limit 50 --since 30m
+```
+
+The job picks the newest verified backup, reads it in full and compares its size and checksum with the manifest, and only then replays it. The run is `Successful` and the log ends with `RESTORE COMPLETE` when every statement was applied; otherwise the last line is `RESTORE FAILED:` with the reason. It needs backup image `2.0.0` or later (the default).
+
+- **It restores into an empty database.** If the database the backup holds already has tables, the job refuses. Restore into a new release, or drop that database first.
+- **A backup restores into the same MySQL release series or a newer one.** A dump from a newer series is refused, and so is a dump from the other of MySQL and MariaDB.
+- **The database comes back under the name it had.** Give a new release the same `database` value in its credentials secret; otherwise the restored database sits beside the new one and the application user has no rights on it.
+- **User accounts are not in a backup.** The release keeps its own `root` and application users and their passwords. Accounts you created by hand, and their grants, are not restored.
+- **The job connects like any other workload.** With `internalAccess.type: workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`; with `none` it cannot connect.
+
+Add `--env NAME=VALUE` to the `cron start` command to change what is restored. None of these is required for a default restore:
+
+| Variable | Use |
+|---|---|
+| `RESTORE_DUMP` | The backup to restore, by file name, such as `mysql-TIMESTAMP.sql.gz`. Default: the newest verified backup. |
+| `RESTORE_FROM` | Read another release's backups: `OLD_RELEASE-mysql` on a dump volume set this release mounts, or another `prefix` in the same bucket. |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a backup that has no manifest. It must still be a complete dump. The job never picks a backup without a manifest by itself. |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays over a database that holds tables. The tables in the backup are replaced by the backup's. |
+
+**Restore another release's volume backups into a new release**, for example after an uninstall. Install the new release with the old dump volume set, wait until the database is ready, then start its restore job with the old release's folder:
+
+```bash
+cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/mysql \
+  --version 1.7.0 --gvc GVC_NAME \
+  --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
+  --set rootPasswordSecretName=ROOT_SECRET_NAME \
+  --set backup.enabled=true --set backup.provider=volume \
+  --set backup.volume.existingVolumeset=OLD_RELEASE-mysql-dumps
+
+cpln workload cron start NEW_RELEASE-db-restore --gvc GVC_NAME --location LOCATION_NAME \
+  --env RESTORE_FROM=OLD_RELEASE-mysql
+```
+
+The new release then writes its own backups to its own folder on the same volume set, and its retention never deletes the old release's dumps.
+
+Releases that share a bucket `prefix` share its backups, and the newest one may come from another release. Give each release its own `prefix`, or name the backup with `RESTORE_DUMP`.
+
+#### By Hand
+
+The database is not reachable from the internet, so the dump is loaded from inside the database container. The `mysql:9` image ships `mysql`, `gunzip` and `base64`, and the container holds the root password as `MYSQL_ROOT_PASSWORD`, so you never type it. These steps start from a bucket; restore a volume set backup with the restore job.
 
 <Steps>
   <Step title="Download the dump">
@@ -365,15 +484,17 @@ The database is not reachable from the internet, so the dump is loaded from insi
   </Step>
 </Steps>
 
-<Note>
-This procedure is verified against the chart's configuration, the dump options the backup image uses and the tools present in the `mysql:9` image. It has not been exercised against a live install of this template version.
-</Note>
+#### Restoring a Volume Snapshot
 
-### Upgrading from 1.5.0
+List the snapshots, then restore one. The workload restarts by itself on the restored volume, and everything written after the snapshot is lost. `LOCATION_NAME` is the location of your GVC that holds the volume.
 
-Version 1.5.1 removes the `aws::ReadOnlyAccess` managed policy from the backup identity. That policy granted read access to **every bucket in your AWS account** and contains no write actions, so it never carried the backup itself — but it was silently supplying any read action your own bucket-scoped policy happened to omit.
+```bash
+cpln volumeset snapshot get RELEASE_NAME-mysql-vs --gvc GVC_NAME
+```
 
-**Update your IAM policy to the full ten-action list under [Backing Up](#backing-up) before upgrading.** If it already matches, no action is needed. The identity now carries `cpln-connector` and your bucket-scoped policy only. Nothing else changes.
+```bash
+cpln volumeset snapshot restore RELEASE_NAME-mysql-vs --gvc GVC_NAME --snapshot-name SNAPSHOT_NAME --location LOCATION_NAME --volume-index 0
+```
 
 ### Upgrading from 1.4.3 or Earlier
 
@@ -387,6 +508,10 @@ Template versions up to 1.4.3 took the database credentials as plain Helm values
 | phpMyAdmin image | `phpmyadmin/phpmyadmin:latest` | `phpmyadmin:5.2.3-apache` |
 | phpMyAdmin credentials | An identity plus the root password in its environment | None — no identity, no secret access |
 | Credential secret | `RELEASE_NAME-mysql-config` held every credential | Not created — credentials live only in your secrets |
+
+<Warning>
+**Do not run `helm upgrade` from 1.1.x or older.** Version 1.2.0 renamed the workload and volume set (`RELEASE_NAME` became `RELEASE_NAME-mysql` and `RELEASE_NAME-mysql-vs`), so an in-place upgrade starts the database on a new, empty volume and removes the old one. Install a new release of the current version, move the data across, then remove the old release.
+</Warning>
 
 <Warning>
 Carrying old values forward stops the upgrade. Both removed keys are rejected at render, so `cpln helm upgrade` fails and your existing release is left untouched and running rather than quietly restarting with a different password. See [Troubleshooting](#troubleshooting) for the exact error text.
@@ -425,11 +550,25 @@ Carrying old values forward stops the upgrade. Both removed keys are rejected at
   </Step>
 </Steps>
 
+### Upgrading from 1.5.0
+
+Version 1.5.1 removes the `aws::ReadOnlyAccess` managed policy from the backup identity. That policy granted read access to **every bucket in your AWS account** and contains no write actions, so it never carried the backup itself — but it was silently supplying any read action your own bucket-scoped policy happened to omit.
+
+**Update your IAM policy to the full ten-action list under [Backing Up](#backing-up) before upgrading.** If it already matches, no action is needed. The identity carries your bucket-scoped policy only.
+
+### Upgrading from 1.5.2 or Earlier
+
+Daily volume snapshots are on by default, and uninstalling takes a final snapshot. Set `volumeset.snapshots.schedule: ""` if you do not want scheduled snapshots. The backup identity attaches only your own IAM policy; no action is needed for that.
+
+### Upgrading from 1.6.0
+
+The default backup image is `mysql-backup:2.0.0`. If your values set `backup.image`, move it to `ghcr.io/controlplane-com/backup-images/mysql-backup:2.0.0`, which the restore job and the `volume` destination need. Your bucket settings and IAM policy stay the same. Dumps already in your bucket have no manifest: restore one with `RESTORE_DUMP` and `RESTORE_ALLOW_UNVERIFIED=true` (see [With the Restore Job](#with-the-restore-job)).
+
 ### Scaling and Availability
 
 This is a single instance on a single volume. The chart pins the workload to exactly one replica (`minScale` and `maxScale` of 1), and there is no replication or clustering mode — do not raise the replica count. Scale vertically with `resources`, and let the volume grow with `volumeset.autoscaling`.
 
-Data lives on the volume set and survives restarts, redeploys and `cpln helm upgrade`. `cpln helm uninstall` deletes the volume set and the database with it; take a backup first.
+Data lives on the volume set and survives restarts, redeploys and `cpln helm upgrade`. `cpln helm uninstall` deletes the data volume set and the database with it, after a final snapshot kept for `volumeset.snapshots.retentionDuration`; take a backup first.
 
 ### Troubleshooting
 
@@ -443,7 +582,7 @@ Data lives on the volume set and survives restarts, redeploys and `cpln helm upg
     cpln workload get-deployments RELEASE_NAME-mysql --gvc GVC_NAME -o yaml
     ```
 
-    **Fix:** create the secret exactly as in [Prerequisites](#prerequisites). The deployment recovers on its own after a few minutes, or force it:
+    **Fix:** create the secret exactly as in [Prerequisites](#prerequisites). The deployment recovers on its own within about 10 minutes, or force it:
 
     ```bash
     cpln workload force-redeployment RELEASE_NAME-mysql --gvc GVC_NAME
@@ -505,6 +644,34 @@ Data lives on the volume set and survives restarts, redeploys and `cpln helm upg
 
     **Fix:** make the IAM policy match the ten-action list under [Backing Up](#backing-up) and confirm `backup.aws.bucket` / `backup.gcp.bucket` and the Cloud Account name are correct. The next scheduled run picks up the change.
   </Accordion>
+  <Accordion title="Backup or restore fails with 'cannot connect'">
+    **Symptom:** the job log shows `Backup FAILED: cannot connect to HOST:3306 as root` or `RESTORE FAILED: cannot connect to the target server as root`.
+
+    **Cause:** the job cannot reach the database, or the root password secret no longer matches the password stored in the database.
+
+    **Fix:** with `internalAccess.type: workload-list`, list both `//gvc/GVC_NAME/workload/RELEASE_NAME-mysql-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore`; do not use `none` with backups on. For a password mismatch, see the access denied entry above.
+  </Accordion>
+  <Accordion title="Backup to a volume set fails with 'Disk quota exceeded'">
+    **Symptom:** the backup run fails and its log shows `Disk quota exceeded`.
+
+    **Cause:** the dump volume is full.
+
+    **Fix:** expand it as in [Volume Set (No Bucket)](#volume-set-no-bucket). Raising `backup.volume.capacity` alone only sizes a new volume.
+  </Accordion>
+  <Accordion title="Restore fails with 'no verified backup'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: no verified backup in /backup/RELEASE_NAME-mysql` or the same message naming your bucket path.
+
+    **Cause:** no dump with a manifest is in the folder the job reads. A new release that mounts an existing volume set looks in its own folder.
+
+    **Fix:** on a volume set, pass `--env RESTORE_FROM=OLD_RELEASE-mysql` (the message lists the other folders). To restore a dump that has no manifest, pass `--env RESTORE_DUMP=mysql-TIMESTAMP.sql.gz --env RESTORE_ALLOW_UNVERIFIED=true`.
+  </Accordion>
+  <Accordion title="Restore fails with 'the target already holds tables'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: the target already holds tables in DATABASE (N)`.
+
+    **Cause:** the database named in the backup is not empty.
+
+    **Fix:** restore into a new release, or drop that database first. `--env RESTORE_ALLOW_NONEMPTY=true` replays over it, replacing the tables the backup contains.
+  </Accordion>
 </AccordionGroup>
 
 ## Important Notes
@@ -512,8 +679,12 @@ Data lives on the volume set and survives restarts, redeploys and `cpln helm upg
 - **Create both prerequisite secrets before installing.** A reference to a secret that does not exist wedges the workload instead of failing the install.
 - **Credentials are applied only when the volume is first initialized.** Rotating a secret afterwards does not change the stored passwords — use `ALTER USER` inside MySQL and update the secret to match.
 - **Do not scale past one replica.** This is a single instance on a single volume, not a replicated cluster.
-- **`cpln helm uninstall` deletes the volume set** and the database with it. Take a backup first.
+- **`cpln helm uninstall` deletes the data volume set** and the database with it. Take a backup first.
+- **The dump volume set of `backup.provider: volume` is kept on uninstall and keeps being billed** until you delete it. To install again under the same release name, set `backup.volume.existingVolumeset` to it.
+- **Use a bucket for production backups.** Deleting the GVC deletes a volume set and every dump on it.
+- **Turning `capacityAI` on or off restarts the database.**
 - **Access changes take a few minutes to apply** after an `internalAccess` or `publicAccess` change — a connection attempt made immediately afterwards is not evidence the knob is broken.
+- **Do not `helm upgrade` from 1.1.x or older.** It starts the database on an empty volume; see [Upgrading from 1.4.3 or Earlier](#upgrading-from-1-4-3-or-earlier).
 - **Upgrading from 1.4.3 or earlier is a breaking change** — the removed keys stop the upgrade rather than resetting a password. See [Upgrading from 1.4.3 or Earlier](#upgrading-from-1-4-3-or-earlier).
 
 ## External References

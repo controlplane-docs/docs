@@ -1,13 +1,13 @@
 ---
 title: MariaDB
 icon: /template-catalog/templates/icons/mariadb.png
-description: Deploy a single-replica MariaDB database on Control Plane using the Template Catalog, with a persistent volume, internal-only access, an optional phpMyAdmin console, and scheduled dumps to S3 or GCS. Two credential secrets must exist before you install.
-keywords: ['mysql fork', 'mysql alternative', 'rdbms', 'sql database', 'oltp', 'innodb', 'mariadb-dump', 'mysqldump', 'galera', 'database template', 'root password rotation', 'restore dump']
+description: Single-replica MariaDB on a persistent volume, with an optional phpMyAdmin console, verified scheduled backups to S3, GCS or a volume set, and a restore job. Two credential secrets must exist before you install into an existing GVC.
+keywords: ['mysql fork', 'mysql alternative', 'rdbms', 'sql database', 'oltp', 'innodb', 'mariadb-dump', 'mysqldump', 'galera', 'database template', 'root password rotation', 'restore dump', 'capacity ai', 'volume set backup']
 ---
 
 ## Overview
 
-MariaDB is a community-developed, MySQL-compatible relational database. This template deploys one MariaDB server on a persistent volume, reachable only from inside your [GVC](/reference/gvc), with an optional phpMyAdmin web console and an optional scheduled dump to an S3 or GCS bucket.
+MariaDB is a community-developed, MySQL-compatible relational database. This template deploys one MariaDB server on a persistent volume, reachable only from inside your [GVC](/reference/gvc), with an optional phpMyAdmin web console and optional scheduled, verified dumps to an S3 or GCS bucket or a shared volume set, plus a restore job you start on demand.
 
 Every credential comes from a secret you create before installing. No password passes through Helm values, so none lands in the release or the stored workload spec, and the template creates no secret of its own.
 
@@ -21,10 +21,12 @@ This template deploys into an **existing** GVC that you already have. It does no
 |---|---|---|---|
 | Workload | `RELEASE_NAME-maria` | MariaDB server (stateful, 1 replica) on TCP `3306` | — |
 | Volume set | `RELEASE_NAME-maria-vs` | `ext4` volume mounted at `/var/lib/mysql`, holding all data | — |
-| Identity | `RELEASE_NAME-maria-identity` | Lets the database and backup workloads read your two secrets; carries the cloud account binding when backups are on | — |
+| Identity | `RELEASE_NAME-maria-identity` | Lets the database, backup and restore workloads read your two secrets; carries the cloud account binding when backups go to S3 or GCS | — |
 | Policy | `RELEASE_NAME-maria-policy` | Grants the identity `reveal` on exactly the two credential secrets you created | — |
 | Workload | `RELEASE_NAME-phpmyadmin` | phpMyAdmin console (serverless) on HTTP `80`; no identity, reads no secret | `phpMyAdmin.enabled: true` |
-| Workload | `RELEASE_NAME-maria-backup` | Scheduled `mysqldump` to S3 or GCS (cron) | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-maria-backup` | Scheduled, verified `mariadb-dump` to S3, GCS or a volume set (cron) | `backup.enabled: true` |
+| Workload | `RELEASE_NAME-db-restore` | Replays a verified backup into this release's database (cron, suspended; you start it) | `backup.enabled: true` |
+| Volume set | `RELEASE_NAME-maria-dumps` | Holds the backups on a shared file system; kept on uninstall by default | `backup.enabled: true` and `backup.provider: volume` without `backup.volume.existingVolumeset` |
 
 ## Prerequisites
 
@@ -64,7 +66,7 @@ cpln workload get-deployments RELEASE_NAME-maria --gvc GVC_NAME -o yaml
 After the secret exists, the deployment recovers on its own within about 10 minutes. To skip the wait, run `cpln workload force-redeployment RELEASE_NAME-maria --gvc GVC_NAME`.
 </Warning>
 
-Scheduled backups additionally need a bucket and a Control Plane cloud account — see [Backing Up](#backing-up). Nothing else is required.
+Backups are optional. To a bucket they need the bucket and a Control Plane cloud account; to a [volume set](#volume-set-no-bucket) they need nothing. See [Backing Up](#backing-up). Nothing else is required.
 
 ## Installation
 
@@ -72,7 +74,7 @@ Create the two secrets above, then install the chart into your GVC, naming them:
 
 ```bash
 cpln helm install RELEASE_NAME oci://ghcr.io/controlplane-com/templates/mariadb \
-  --version 1.5.1 --gvc GVC_NAME \
+  --version 1.6.0 --gvc GVC_NAME \
   --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
   --set rootPasswordSecretName=ROOT_SECRET_NAME
 ```
@@ -112,8 +114,13 @@ image: mariadb:11.8.10 # 11.8 LTS (supported to 2028-06); exact patch so a redep
 ### Credentials
 
 ```yaml
-credentialsSecretName: my-mariadb-credentials   # dictionary secret: username, password, database — must EXIST BEFORE INSTALL
-rootPasswordSecretName: my-mariadb-root-password # opaque secret (encoding: plain): the root password — must EXIST BEFORE INSTALL
+# `dictionary` secret holding exactly three keys: `username`, `password`, `database`.
+# This is the credential you put in your applications' connection strings.
+credentialsSecretName: my-mariadb-credentials
+
+# `opaque` secret (encoding: plain) holding the MariaDB root password. Deliberately
+# separate, so sharing the application credentials above does not hand out root.
+rootPasswordSecretName: my-mariadb-root-password
 ```
 
 Both values are secret **names**. The workload reads the contents through `cpln://secret/...` references, and the policy grants `reveal` on exactly these two secrets. An application given the dictionary secret has no path to `root`.
@@ -127,8 +134,16 @@ resources:
   maxCpu: 250m
   maxMemory: 264Mi
 
+capacityAI: false # true: the platform sizes the database from its usage, between the min and max above
+
 timeoutSeconds: 15
 ```
+
+`capacityAI` applies to the database workload only. Turning it on or off restarts the database.
+
+<Note>
+With `capacityAI: false`, a `minCpu` below a quarter of `maxCpu` is rejected when the workload is applied, so raise `minCpu` together with `maxCpu`. With `capacityAI: true` the CPU minimum can be more than 4 times below the maximum.
+</Note>
 
 ### Storage
 
@@ -155,6 +170,8 @@ internalAccess: # Which workloads may reach MariaDB on port 3306
   workloads: [] # only used when type is workload-list
     #- //gvc/GVC_NAME/workload/WORKLOAD_NAME
 ```
+
+When backups are on, the backup and restore jobs connect to the database like any other workload. With `workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-maria-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`. With `none` neither job can connect.
 
 The database is never published to the internet by this template. Reach it from workloads inside the GVC, or from your machine with `cpln port-forward` (see [Connecting](#connecting)).
 
@@ -186,14 +203,14 @@ The console holds no credential of its own: it has no identity and no access to 
 ```yaml
 backup:
   enabled: false
-  image: ghcr.io/controlplane-com/backup-images/mysql-backup:1.0.0 # compatible with all MariaDB versions
+  image: ghcr.io/controlplane-com/backup-images/mysql-backup:2.0.0 # MariaDB 10.11 and later
   schedule: "0 2 * * *"   # daily at 2am UTC
 
   resources:
     cpu: 100m
     memory: 128Mi
 
-  provider: aws # Options: aws or gcp
+  provider: aws # options: aws, gcp, volume
 
   aws:
     bucket: my-backup-bucket
@@ -206,9 +223,21 @@ backup:
     bucket: my-backup-bucket
     cloudAccountName: my-backup-cloudaccount
     prefix: mariadb/backups # folder name where your backups will be stored
+
+  volume: # a shared volume set in this GVC, instead of a bucket (provider: volume)
+    capacity: 10 # GiB (minimum is 10)
+    keepOnUninstall: true # keep the dump volume set, and the backups on it, when the release is uninstalled
+    existingVolumeset: "" # mount this volume set instead of creating one
+
+  retention: # provider volume only: the backup job deletes old backups after each backup
+    keepDaily: 7 # the newest backup of each of the last 7 days that have one
+    keepWeekly: 4 # the newest backup of each of the last 4 weeks that have one
+    maxAgeHours: 36 # safety limit: delete only when the newest verified backup is newer than this
 ```
 
-The bucket, cloud account and IAM setup each provider needs is under [Backing Up](#backing-up).
+Set `backup.provider` to `aws`, `gcp` or `volume`. The `aws` and `gcp` sections apply to that provider; `volume` and `retention` apply to the volume set destination only. The setup for each destination is under [Backing Up](#backing-up).
+
+A values file that sets `backup.image` to a version older than `2.0.0` keeps bucket backups working, but cannot use the `volume` destination or the restore job.
 
 ## Connecting
 
@@ -241,7 +270,17 @@ mariadb --host=127.0.0.1 --port=3306 --user=appuser -p appdb
 
 ### Backing Up
 
-When `backup.enabled: true`, a cron workload runs `mysqldump --databases` against the database named in your credentials secret on `backup.schedule`, authenticating as `root`, and uploads the gzipped result to `BUCKET/PREFIX/mysql-<timestamp>.sql.gz`. Both credentials come from the same two secrets the database uses; the bucket, region and prefix are plain configuration. Complete the steps for your provider before enabling it.
+Backups are off by default. Enable them with `backup.enabled: true`, pick a `backup.provider`, and complete that destination's setup first. A bucket and its cloud account must exist before you enable the backup; a [volume set](#volume-set-no-bucket) needs nothing created first.
+
+Each run writes one consistent `mariadb-dump` of the database named in your credentials secret, gzip-compressed, as `mysql-TIMESTAMP.sql.gz`: under `backup.PROVIDER.prefix` in your bucket, or in the folder `RELEASE_NAME-maria` on the volume set. It holds that database's tables, views, triggers, stored routines and events. It holds no user accounts. The job connects as `root`.
+
+Each backup is checked while it is written. Once the stored copy is verified, the job writes `mysql-TIMESTAMP.sql.gz.manifest.json` next to it. Only a dump with a manifest counts as a verified backup.
+
+To run a backup now, start the job yourself:
+
+```bash
+cpln workload cron start RELEASE_NAME-maria-backup --gvc GVC_NAME --location LOCATION_NAME
+```
 
 <Tabs>
   <Tab title="AWS S3">
@@ -285,9 +324,42 @@ When `backup.enabled: true`, a cron workload runs `mysqldump --databases` agains
   </Tab>
 </Tabs>
 
+#### Volume Set (No Bucket)
+
+With `backup.provider: volume` the backups go to a shared volume set in the same GVC, `RELEASE_NAME-maria-dumps`, which the template creates. Each dump and its manifest are written to the folder `RELEASE_NAME-maria` on it. No bucket, cloud account or credential is involved, and the backup job has no outbound internet access.
+
+```yaml
+backup:
+  enabled: true
+  provider: volume
+  volume:
+    capacity: 10
+```
+
+- **The backup job deletes old backups itself.** After each verified backup it keeps the newest verified backup of each of the `backup.retention.keepDaily` most recent days that have one and of each of the `keepWeekly` most recent weeks that have one, and deletes the other verified backups. Retention is always on for this destination, and a dump without a manifest is never deleted.
+- **`maxAgeHours` is a safety limit.** The job deletes nothing unless the newest verified backup is newer than that.
+- **Size it for the backups you keep.** With the defaults and a daily schedule that is up to 11 dumps. Nothing is deleted until backups exist on `keepDaily` different days. For a volume set the template created, each run logs `Volume usage: N MiB of N GiB` and warns from 80%. A full volume refuses the write, and the backup fails without leaving a partial dump.
+- **Grow a volume with the CLI.** Raising `backup.volume.capacity` alone only sizes a new volume, so expand the existing one (size in GiB) and set the value to the same number:
+
+```bash
+cpln volumeset expand RELEASE_NAME-maria-dumps --gvc GVC_NAME --new-size 20 --location LOCATION_NAME --volume-index 0
+```
+
+- **The volume set outlives the release.** With `backup.volume.keepOnUninstall: true` (the default), `cpln helm uninstall` leaves it in the GVC, and it is billed until you delete it:
+
+```bash
+cpln volumeset delete RELEASE_NAME-maria-dumps --gvc GVC_NAME
+```
+
+- **Reuse a volume set with `backup.volume.existingVolumeset`.** The template then creates none and mounts the one you name. Use it to install again after an uninstall (an install under the same release name fails while the kept volume set exists, unless you set this), and to [restore another release's backups](#with-the-restore-job) into a new one. A release never deletes a volume set it mounts this way.
+
+<Warning>
+**A bucket is the safer place for production backups.** Deleting the GVC deletes the volume set and every dump on it, the volume takes no snapshots, and nothing stops a job that mounts it from deleting dumps. In a GVC with several locations each location has its own volume, so a restore sees the dumps of the location it runs in. A BYOK location needs shared storage set up before it can hold a shared volume set.
+</Warning>
+
 #### Backup retention
 
-The backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy, so expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
+With `backup.provider: volume` the backup job [prunes old backups itself](#volume-set-no-bucket); the rest of this section is for buckets. On a bucket the backup job only uploads; it never deletes old backups. To keep a fixed window, add a lifecycle rule on the bucket that expires objects under the backup prefix. Each backup is a complete, standalone copy with its manifest next to it, so one rule covers both and expiring old ones never affects restoring a newer one. Set the window to at least your retention plus one backup interval, and note that an age rule keeps no minimum: if backups stop running, the last ones expire too.
 
 The rules below use the default prefix `mariadb/backups/`; change it if you changed `backup.<provider>.prefix`.
 
@@ -317,7 +389,52 @@ Lifecycle rules run in the background; objects are removed within about a day of
 
 ### Restoring a Backup
 
-There are two kinds of copy: [volume snapshots](#storage) of the whole data directory, on by default, and the optional SQL dumps in your bucket.
+There are two kinds of copy: [volume snapshots](#storage) of the whole data directory, on by default, and the optional SQL dumps in your bucket or on a volume set. Restore a dump with the [restore job](#with-the-restore-job) the release includes, or [by hand](#restoring-a-sql-dump) from a bucket.
+
+#### With the Restore Job
+
+When backups are on, the release has a suspended cron workload, `RELEASE_NAME-db-restore`, for every destination. It never runs on its own. Start it to replay a backup into this release's database, then read the result and the log:
+
+```bash
+cpln workload cron start RELEASE_NAME-db-restore --gvc GVC_NAME --location LOCATION_NAME
+cpln workload cron get RELEASE_NAME-db-restore --gvc GVC_NAME
+cpln logs '{gvc="GVC_NAME", workload="RELEASE_NAME-db-restore"}' --limit 50 --since 30m
+```
+
+The job picks the newest verified backup, reads it in full and compares its size and checksum with the manifest, and only then replays it. The run is `Successful` and the log ends with `RESTORE COMPLETE` when every statement was applied; otherwise the last line is `RESTORE FAILED:` with the reason. It needs backup image `2.0.0` or later (the default).
+
+- **It restores into an empty database.** If the database the backup holds already has tables, the job refuses. Restore into a new release, or drop that database first.
+- **A backup restores into the same MariaDB release series or a newer one.** A dump from a newer series is refused, and so is a dump from the other of MySQL and MariaDB.
+- **The database comes back under the name it had.** Give a new release the same `database` value in its credentials secret; otherwise the restored database sits beside the new one and the application user has no rights on it.
+- **User accounts are not in a backup.** The release keeps its own `root` and application users and their passwords. Accounts you created by hand, and their grants, are not restored.
+- **The job connects like any other workload.** With `internalAccess.type: workload-list`, add `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore` to `internalAccess.workloads`; with `none` it cannot connect.
+
+Add `--env NAME=VALUE` to the `cron start` command to change what is restored. None of these is required for a default restore:
+
+| Variable | Use |
+|---|---|
+| `RESTORE_DUMP` | The backup to restore, by file name, such as `mysql-TIMESTAMP.sql.gz`. Default: the newest verified backup. |
+| `RESTORE_FROM` | Read another release's backups: `OLD_RELEASE-maria` on a dump volume set this release mounts, or another `prefix` in the same bucket. |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a backup that has no manifest. It must still be a complete dump. The job never picks a backup without a manifest by itself. |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays over a database that holds tables. The tables in the backup are replaced by the backup's. |
+
+**Restore another release's volume backups into a new release**, for example after an uninstall. Install the new release with the old dump volume set, wait until the database is ready, then start its restore job with the old release's folder:
+
+```bash
+cpln helm install NEW_RELEASE oci://ghcr.io/controlplane-com/templates/mariadb \
+  --version 1.6.0 --gvc GVC_NAME \
+  --set credentialsSecretName=CREDENTIALS_SECRET_NAME \
+  --set rootPasswordSecretName=ROOT_SECRET_NAME \
+  --set backup.enabled=true --set backup.provider=volume \
+  --set backup.volume.existingVolumeset=OLD_RELEASE-maria-dumps
+
+cpln workload cron start NEW_RELEASE-db-restore --gvc GVC_NAME --location LOCATION_NAME \
+  --env RESTORE_FROM=OLD_RELEASE-maria
+```
+
+The new release then writes its own backups to its own folder on the same volume set, and its retention never deletes the old release's dumps.
+
+Releases that share a bucket `prefix` share its backups, and the newest one may come from another release. Give each release its own `prefix`, or name the backup with `RESTORE_DUMP`.
 
 #### Restoring a volume snapshot
 
@@ -333,11 +450,7 @@ cpln volumeset snapshot restore RELEASE_NAME-maria-vs --gvc GVC_NAME --snapshot-
 
 #### Restoring a SQL dump
 
-The dump was taken with `mysqldump --databases`, so it recreates the database itself (`CREATE DATABASE IF NOT EXISTS` plus `USE`) and is loaded as `root` without naming a database. Download it, tunnel to the server, and feed it to a local `mariadb` (or `mysql`) client. The root password is the payload of your `rootPasswordSecretName` secret.
-
-<Note>
-Rehearse the restore on a scratch release before you rely on it.
-</Note>
+These steps load a dump from a bucket; restore a volume set backup with the restore job. The dump was taken with `--databases`, so it recreates the database itself (`CREATE DATABASE IF NOT EXISTS` plus `USE`) and is loaded as `root` without naming a database. Download it, tunnel to the server, and feed it to a local `mariadb` client. The root password is the payload of your `rootPasswordSecretName` secret.
 
 ```bash
 # AWS S3 (for GCS: gsutil cp gs://BUCKET_NAME/PREFIX/mysql-TIMESTAMP.sql.gz .)
@@ -387,6 +500,8 @@ An upgrade that still carries `config` or `enablePhpMyAdmin` is rejected at rend
 **From 1.4.1 or earlier.** Version 1.5.0 turns on daily volume snapshots and takes a final snapshot when the volume set is deleted. Set `volumeset.snapshots.schedule: ""` if you do not want scheduled snapshots. The backup identity also no longer attaches the `cpln-connector` AWS policy, only your own IAM policy; no action is needed for that.
 
 **From 1.5.0.** Version 1.5.1 pins the image to `mariadb:11.8.10` in place of the floating `mariadb:11` tag; upgrading does not change the server version. If your values set `image` yourself, that value still applies, so update it to the pinned tag.
+
+**From 1.5.1 or earlier.** The default backup image is `mysql-backup:2.0.0`. If your values set `backup.image`, move it to `ghcr.io/controlplane-com/backup-images/mysql-backup:2.0.0`, which the restore job and the `volume` destination need. Your bucket settings and IAM policy stay the same. Dumps already in your bucket have no manifest: restore one with `RESTORE_DUMP` and `RESTORE_ALLOW_UNVERIFIED=true` (see [With the Restore Job](#with-the-restore-job)).
 
 ### Scaling and Availability
 
@@ -460,6 +575,34 @@ This is a single MariaDB server on one volume. Keep the replica count at one: ad
 
     **Fix:** Update your IAM policy to the full action list under [Backing Up](#backing-up).
   </Accordion>
+  <Accordion title="Backup or restore fails with 'cannot connect'">
+    **Symptom:** the job log shows `Backup FAILED: cannot connect to HOST:3306 as root` or `RESTORE FAILED: cannot connect to the target server as root`.
+
+    **Cause:** the job cannot reach the database, or the root password secret no longer matches the password stored in the database.
+
+    **Fix:** with `internalAccess.type: workload-list`, list both `//gvc/GVC_NAME/workload/RELEASE_NAME-maria-backup` and `//gvc/GVC_NAME/workload/RELEASE_NAME-db-restore`; do not use `none` with backups on. For a password mismatch, see the access denied entry above.
+  </Accordion>
+  <Accordion title="Backup to a volume set fails with 'Disk quota exceeded'">
+    **Symptom:** the backup run fails and its log shows `Disk quota exceeded`.
+
+    **Cause:** the dump volume is full.
+
+    **Fix:** expand it as in [Volume Set (No Bucket)](#volume-set-no-bucket). Raising `backup.volume.capacity` alone only sizes a new volume.
+  </Accordion>
+  <Accordion title="Restore fails with 'no verified backup'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: no verified backup in /backup/RELEASE_NAME-maria` or the same message naming your bucket path.
+
+    **Cause:** no dump with a manifest is in the folder the job reads. A new release that mounts an existing volume set looks in its own folder.
+
+    **Fix:** on a volume set, pass `--env RESTORE_FROM=OLD_RELEASE-maria` (the message lists the other folders). To restore a dump that has no manifest, pass `--env RESTORE_DUMP=mysql-TIMESTAMP.sql.gz --env RESTORE_ALLOW_UNVERIFIED=true`.
+  </Accordion>
+  <Accordion title="Restore fails with 'the target already holds tables'">
+    **Symptom:** the restore log ends with `RESTORE FAILED: the target already holds tables in DATABASE (N)`.
+
+    **Cause:** the database named in the backup is not empty.
+
+    **Fix:** restore into a new release, or drop that database first. `--env RESTORE_ALLOW_NONEMPTY=true` replays over it, replacing the tables the backup contains.
+  </Accordion>
 </AccordionGroup>
 
 ## Important Notes
@@ -470,6 +613,9 @@ This is a single MariaDB server on one volume. Keep the replica count at one: ad
 - **`phpMyAdmin.publicAccess.enabled: true` puts a database console on the internet.** Leave it off unless you have a reason, and never without strong passwords.
 - **Access changes take a few minutes to propagate.** Retry before concluding an `internalAccess` or `publicAccess` change failed.
 - **`cpln helm uninstall` deletes the volume set and the database with it.** Take a dump first if you need the data. Your two secrets are not touched; they are yours, not the chart's.
+- **The dump volume set of `backup.provider: volume` is kept on uninstall and keeps being billed** until you delete it. To install again under the same release name, set `backup.volume.existingVolumeset` to it.
+- **Use a bucket for production backups.** Deleting the GVC deletes a volume set and every dump on it.
+- **Turning `capacityAI` on or off restarts the database.**
 - **Do not `helm upgrade` from 1.1.x or older.** It starts the database on an empty volume; see [Upgrading from Earlier Versions](#upgrading-from-earlier-versions).
 - **Upgrading from 1.3.2 or earlier is a breaking change.** Create the secrets and drop `config` and `enablePhpMyAdmin` first; see [Upgrading from Earlier Versions](#upgrading-from-earlier-versions).
 
